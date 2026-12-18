@@ -1194,6 +1194,63 @@ test("sends attachments as content blocks the agent advertises, and a path for t
       expect(blocks[1]?.mimeType).toBe("image/png")
       expect(blocks[0]?.text).toMatch(/^look\n\n\[Attached file \(application\/pdf\): .+\.pdf\]$/)
     }
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent with embedded context receives a PDF as a resource block", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--echo-blocks", "--prompt-capabilities", "image,embeddedContext"] })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({
+      server: "fake",
+      prompt: "read",
+      attachments: [{ mediaType: "application/pdf", data: "JVBERi0=", name: "spec.pdf" }],
+      key: "chat",
+      sessionKey: "chat",
+    })
+    expect(JSON.parse(turn.text)).toEqual([
+      { type: "text", text: "read" },
+      { type: "resource", mimeType: "application/pdf" },
+    ])
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("returns the turn's context occupancy and token usage", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--turn-usage"] })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
+    expect(turn.usage).toEqual({
+      contextUsed: 12,
+      contextSize: 200,
+      inputTokens: 90,
+      outputTokens: 30,
+      thoughtTokens: 8,
+      cachedReadTokens: 40,
+    })
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent that only reports usage_update still yields its context occupancy", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
+    expect(turn.usage).toEqual({ contextUsed: 12, contextSize: 200 })
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("tracks session modes, switches a live session and keeps the choice for later sessions", async () => {
   const dir = await cwd()
   const rpcLog = join(dir, "rpc.jsonl")
@@ -1219,36 +1276,6 @@ test("tracks session modes, switches a live session and keeps the choice for lat
   }
 })
 
-test("an agent with embedded context receives a PDF as a resource block", async () => {
-  const dir = await cwd()
-  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--echo-blocks", "--prompt-capabilities", "image,embeddedContext"] })
-  try {
-    await instance.initialize()
-    const turn = await instance.run({
-      server: "fake",
-      prompt: "read",
-      attachments: [{ mediaType: "application/pdf", data: "JVBERi0=", name: "spec.pdf" }],
-      key: "chat",
-      sessionKey: "chat",
-    })
-    expect(JSON.parse(turn.text)).toEqual([
-      { type: "text", text: "read" },
-      { type: "resource", mimeType: "application/pdf" },
-    ])
-test("returns the turn's context occupancy and token usage", async () => {
-  const dir = await cwd()
-  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--turn-usage"] })
-  try {
-    await instance.initialize()
-    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
-    expect(turn.usage).toEqual({
-      contextUsed: 12,
-      contextSize: 200,
-      inputTokens: 90,
-      outputTokens: 30,
-      thoughtTokens: 8,
-      cachedReadTokens: 40,
-    })
 test("follows a mode change the agent reports itself", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
@@ -1261,14 +1288,11 @@ test("follows a mode change the agent reports itself", async () => {
   }
 })
 
-test("an agent that only reports usage_update still yields its context occupancy", async () => {
 test("an agent without modes reports none", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir })
   try {
     await instance.initialize()
-    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
-    expect(turn.usage).toEqual({ contextUsed: 12, contextSize: 200 })
     await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
     expect(instance.sessionModes("fake", "chat")).toBeUndefined()
   } finally {
