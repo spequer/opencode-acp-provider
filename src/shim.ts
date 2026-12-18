@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
 import { randomUUID } from "node:crypto"
 import type { AcpServerManager } from "./server-manager.ts"
-import type { SessionUpdate } from "./acp-client.ts"
+import type { AcpTurnUsage, SessionUpdate } from "./acp-client.ts"
 import { applyToolUpdate, planToToolState, type AcpToolState } from "./acp-tools.ts"
 import { buildPrompts, historyLimits, isAuxiliaryRequest, type ChatMessage } from "./prompt.ts"
 import { currentTurnAttachments, parseAttachments } from "./attachments.ts"
@@ -31,6 +31,23 @@ export interface ShimOptions {
    * drops their connections. Defaults to 30 minutes, matching one ACP turn.
    */
   drainTimeoutMs?: number
+  /** Add each turn's token usage to the final chunk. Defaults to false. */
+  reportUsage?: boolean
+}
+
+/** A turn's ACP usage in the chat-completions `usage` shape. */
+export function openAiUsage(usage: AcpTurnUsage | undefined) {
+  if (!usage) return undefined
+  const prompt = usage.contextUsed ?? usage.inputTokens
+  const completion = usage.outputTokens
+  if (prompt === undefined && completion === undefined) return undefined
+  return {
+    prompt_tokens: prompt ?? 0,
+    completion_tokens: completion ?? 0,
+    total_tokens: (prompt ?? 0) + (completion ?? 0),
+    ...(usage.cachedReadTokens !== undefined ? { prompt_tokens_details: { cached_tokens: usage.cachedReadTokens } } : {}),
+    ...(usage.thoughtTokens !== undefined ? { completion_tokens_details: { reasoning_tokens: usage.thoughtTokens } } : {}),
+  }
 }
 
 const DEFAULT_MAX_BODY_BYTES = 32 * 1024 * 1024
@@ -223,7 +240,7 @@ export async function createShim(options: ShimOptions) {
       if (!res.writableEnded) controller.abort()
     })
 
-    const writeChunk = (delta: Record<string, unknown>, reason: string | null = null) => {
+    const writeChunk = (delta: Record<string, unknown>, reason: string | null = null, usage?: unknown) => {
       if (!stream || res.destroyed || res.writableEnded) return
       res.write(
         `data: ${JSON.stringify({
@@ -232,6 +249,7 @@ export async function createShim(options: ShimOptions) {
           created,
           model: modelID,
           choices: [{ index: 0, delta, finish_reason: reason }],
+          ...(usage ? { usage } : {}),
         })}\n\n`,
       )
     }
@@ -379,8 +397,9 @@ export async function createShim(options: ShimOptions) {
       }
 
       const reason = finishReason(result.stopReason)
+      const usage = options.reportUsage ? openAiUsage(result.usage) : undefined
       if (stream) {
-        writeChunk({}, reason)
+        writeChunk({}, reason, usage)
         if (!res.destroyed && !res.writableEnded) {
           res.write("data: [DONE]\n\n")
           res.end()
@@ -401,6 +420,7 @@ export async function createShim(options: ShimOptions) {
                 finish_reason: reason,
               },
             ],
+            ...(usage ? { usage } : {}),
           }),
         )
       }

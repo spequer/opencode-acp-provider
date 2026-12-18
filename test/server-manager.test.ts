@@ -489,7 +489,7 @@ test("runs a turn queued behind a failed one on the same session", async () => {
       ),
     ])
     expect(firstError).toBe("scripted failure")
-    expect(secondResult).toEqual({ stopReason: "end_turn", text: "got:queued turn" })
+    expect(secondResult).toMatchObject({ stopReason: "end_turn", text: "got:queued turn" })
   } finally {
     await instance.stop()
   }
@@ -1213,6 +1213,32 @@ test("an agent with embedded context receives a PDF as a resource block", async 
       { type: "text", text: "read" },
       { type: "resource", mimeType: "application/pdf" },
     ])
+test("returns the turn's context occupancy and token usage", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--turn-usage"] })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
+    expect(turn.usage).toEqual({
+      contextUsed: 12,
+      contextSize: 200,
+      inputTokens: 90,
+      outputTokens: 30,
+      thoughtTokens: 8,
+      cachedReadTokens: 40,
+    })
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent that only reports usage_update still yields its context occupancy", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    const turn = await instance.run({ server: "fake", prompt: "count", key: "chat", sessionKey: "chat" })
+    expect(turn.usage).toEqual({ contextUsed: 12, contextSize: 200 })
   } finally {
     await instance.stop()
   }
