@@ -1799,6 +1799,67 @@ test("a turn waiting behind a slow mode switch can be cancelled at once", async 
   }
 })
 
+test("follows the agent's mode on a resumed session that reported no modes", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const options = { defaultCwd: dir, sessions: sessionStore, agentArgs: ["--modes", "--sessions-file", sessionsFile] }
+  const first = manager(options)
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "default")
+  await first.instance.stop()
+
+  const second = manager(options)
+  try {
+    await second.instance.initialize()
+    // The fake agent's session/load reports no modes, as ACP allows.
+    await second.instance.run({ server: "fake", prompt: { fresh: "x", reused: "resumed" }, key: "chat", sessionKey: "chat" })
+    await second.instance.run({
+      server: "fake",
+      prompt: { fresh: "switch mode to plan", reused: "switch mode to plan" },
+      key: "chat",
+      sessionKey: "chat",
+    })
+    const modes = second.instance.sessionModes("fake", "chat")
+    expect(modes?.currentModeId).toBe("plan")
+    expect(modes?.availableModes.map((mode) => mode.id)).toContain("acceptEdits")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("reading modes does not wait for a session that is still opening", async () => {
+  const dir = await cwd()
+  const { sessionStore } = store()
+  const { instance } = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes"],
+    mcp: {
+      async prepare() {
+        return {
+          async open() {
+            await wait(600)
+            return { servers: [], release() {} }
+          },
+        }
+      },
+    },
+  })
+  try {
+    await instance.initialize()
+    const turn = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(30)
+    const startedAt = Date.now()
+    await instance.loadSessionModes("fake", "chat")
+    expect(Date.now() - startedAt).toBeLessThan(300)
+    await turn
+  } finally {
+    await instance.stop()
+  }
+})
+
 test("a stopped manager refuses mode switches", async () => {
   const dir = await cwd()
   const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })

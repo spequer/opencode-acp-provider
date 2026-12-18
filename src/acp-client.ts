@@ -266,7 +266,8 @@ function parseModes(value: unknown): AcpSessionModes | undefined {
       }]
     })
     : []
-  if (modes.length === 0) return undefined
+  // A resume may report only the current mode; the server's catalog fills in the rest.
+  if (modes.length === 0) return typeof currentModeId === "string" && currentModeId ? { currentModeId, availableModes: [] } : undefined
   return { ...(typeof currentModeId === "string" ? { currentModeId } : {}), availableModes: modes }
 }
 
@@ -623,7 +624,8 @@ export class AcpClient {
       this.sessions.get(sessionId)?.onCommands?.(commands)
     } else if (update.sessionUpdate === "current_mode_update" && typeof update.currentModeId === "string") {
       const session = this.sessions.get(sessionId)
-      if (session?.modes) session.modes = { ...session.modes, currentModeId: update.currentModeId }
+      // A resumed session may have reported no modes; its current one still counts.
+      if (session) session.modes = { availableModes: session.modes?.availableModes ?? [], currentModeId: update.currentModeId }
     } else if (update.sessionUpdate === "usage_update") {
       this.log(
         "debug",
@@ -1117,8 +1119,8 @@ export class AcpClient {
     if (session && !this.matchesOwner(session, owner)) throw new AcpError("ACP session is owned by another client", -32003)
     const result = await this.request("session/set_mode", { sessionId, modeId })
     // Another owner may have taken the session over while the request was out.
-    if (session?.modes && this.sessions.get(sessionId) === session) {
-      session.modes = { ...session.modes, currentModeId: modeId }
+    if (session && this.sessions.get(sessionId) === session) {
+      session.modes = { availableModes: session.modes?.availableModes ?? [], currentModeId: modeId }
     }
     return result
   }
