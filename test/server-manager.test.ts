@@ -1474,8 +1474,9 @@ test("keeps a deferred mode choice when the agent exits while applying it", asyn
   }
 })
 
-test("rejects a queued mode switch when the session fails to open before session/new", async () => {
+test("a mode switch queued behind a session that fails to open is kept for the next one", async () => {
   const dir = await cwd()
+  let failLease = true
   const { instance } = manager({
     defaultCwd: dir,
     agentArgs: ["--modes"],
@@ -1484,7 +1485,8 @@ test("rejects a queued mode switch when the session fails to open before session
         return {
           async open() {
             await wait(80)
-            throw new Error("lease failed")
+            if (failLease) throw new Error("lease failed")
+            return { servers: [], release() {} }
           },
         }
       },
@@ -1497,7 +1499,11 @@ test("rejects a queued mode switch when the session fails to open before session
     const mode = instance.setSessionMode("fake", "chat", "plan")
     const [turnResult, modeResult] = await Promise.allSettled([turn, mode])
     expect(turnResult.status === "rejected" && String(turnResult.reason)).toContain("lease failed")
-    expect(modeResult.status === "rejected" && String(modeResult.reason)).toContain("lease failed")
+    expect(modeResult.status === "fulfilled" && modeResult.value?.currentModeId).toBe("plan")
+
+    failLease = false
+    await instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
   } finally {
     await instance.stop()
   }
@@ -1697,6 +1703,108 @@ test("a mode switch while a replacement opens its MCP lease reaches the replacem
   } finally {
     await instance.stop()
   }
+})
+
+test("concurrent mode switches apply in order, so the later choice wins", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--set-mode-delay", "200"],
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    const toPlan = instance.setSessionMode("fake", "chat", "plan")
+    const back = instance.setSessionMode("fake", "chat", "default")
+    await Promise.all([toPlan, back])
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("an agent exit while applying the server's default mode keeps the stored session", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const base = { defaultCwd: dir, sessions: sessionStore, mode: "plan" }
+  const first = manager({ ...base, agentArgs: ["--modes", "--sessions-file", sessionsFile] })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.stop()
+
+  const second = manager({
+    ...base,
+    agentArgs: ["--modes", "--sessions-file", sessionsFile, "--exit-on-mode-once", join(dir, "exited")],
+  })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await expect(second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })).rejects.toThrow()
+    const retry = await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(retry.text).toBe("got:resumed")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a restored session whose saved mode is refused stays resumable", async () => {
+  const dir = await cwd()
+  const sessionsFile = join(dir, "sessions.json")
+  const { sessionStore } = store()
+  const first = manager({ defaultCwd: dir, sessions: sessionStore, agentArgs: ["--modes", "--sessions-file", sessionsFile] })
+  await first.instance.initialize()
+  await first.instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+  await first.instance.setSessionMode("fake", "chat", "plan")
+  await first.instance.stop()
+
+  const second = manager({
+    defaultCwd: dir,
+    sessions: sessionStore,
+    agentArgs: ["--modes", "--sessions-file", sessionsFile, "--reject-mode", "plan"],
+  })
+  try {
+    await second.instance.initialize()
+    const prompt = { fresh: "fresh", reused: "resumed" }
+    await expect(second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })).rejects.toThrow(
+      "mode plan rejected",
+    )
+    const retry = await second.instance.run({ server: "fake", prompt, key: "chat", sessionKey: "chat" })
+    expect(retry.text).toBe("got:resumed")
+  } finally {
+    await second.instance.stop()
+  }
+})
+
+test("a turn waiting behind a slow mode switch can be cancelled at once", async () => {
+  const dir = await cwd()
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-set-mode", "plan", "--set-mode-delay", "600"],
+  })
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    const switching = instance.setSessionMode("fake", "chat", "plan")
+    const controller = new AbortController()
+    const turn = instance.run({ server: "fake", prompt: "second", key: "chat", sessionKey: "chat", signal: controller.signal })
+    await wait(50)
+    const cancelledAt = Date.now()
+    controller.abort()
+    expect((await turn).stopReason).toBe("cancelled")
+    expect(Date.now() - cancelledAt).toBeLessThan(300)
+    await switching
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("a stopped manager refuses mode switches", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir, agentArgs: ["--modes"] })
+  await instance.initialize()
+  await instance.stop()
+  await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("stopped")
 })
 
 test("rejects setSessionMode when the agent has not reported any session modes", async () => {
