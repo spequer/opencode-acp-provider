@@ -3,6 +3,7 @@ import type { AcpCommand } from "./acp-client.ts"
 import type { AcpServerManager, LogFn } from "./server-manager.ts"
 import { followSkillUpdates } from "./skills.ts"
 import { agentName, errorMessage } from "./util.ts"
+import { MODE_COMMAND, runModeCommand } from "./modes.ts"
 
 /**
  * Exposes the slash commands an ACP agent advertises as OpenCode commands.
@@ -54,8 +55,11 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
       if (server && id !== server) continue
       if (state.config.disabled) continue
       // Not reported yet: keep the cached list until the agent sends its own.
-      if (state.commands === undefined) continue
-      const forwarded = forwardable(state.commands, skills)
+      if (state.commands === undefined && !state.modes) continue
+      const advertised = state.commands === undefined
+        ? (commands.get(id) ?? []).filter((command) => command.name !== MODE_COMMAND)
+        : forwardable(state.commands, skills)
+      const forwarded = state.modes ? [modeCommand(state.config), ...advertised] : advertised
       const previous = commands.get(id)
       if (forwarded.length) {
         commands.set(id, forwarded)
@@ -87,6 +91,20 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
    * model. Refuse rather than send the text to an agent that has no such
    * command.
    */
+  const assertSessionServer = async (server: string, name: string, sessionID: string) => {
+    const state = manager.get(server)
+    if (!state) throw new Error(`ACP server "${server}" is no longer configured.`)
+    const agent = agentName(state.config)
+    const session = await ctx.session.get({ sessionID })
+    const providerID = session.model?.providerID
+    if (!providerID || serverForProvider(providerID) !== server) {
+      throw new Error(
+        `/${server}:${name} belongs to ${agent}, but this session is using ` +
+          `${providerID ?? "no model"}. Switch the session to ${agent} to run it.`,
+      )
+    }
+  }
+
   const forward = async (input: {
     server: string
     name: string
@@ -94,18 +112,7 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
     text: string
     delivery: "steer" | "queue"
   }) => {
-    const state = manager.get(input.server)
-    if (!state) throw new Error(`ACP server "${input.server}" is no longer configured.`)
-    const agent = agentName(state.config)
-
-    const session = await ctx.session.get({ sessionID: input.sessionID })
-    const providerID = session.model?.providerID
-    if (!providerID || serverForProvider(providerID) !== input.server) {
-      throw new Error(
-        `/${input.server}:${input.name} belongs to ${agent}, but this session is using ` +
-          `${providerID ?? "no model"}. Switch the session to ${agent} to run it.`,
-      )
-    }
+    await assertSessionServer(input.server, input.name, input.sessionID)
 
     const text = input.text.trim()
     await ctx.session.prompt({
@@ -118,6 +125,17 @@ export async function createCommandBridge(options: CommandBridgeOptions): Promis
   const registration = await ctx.command.transform((editor) => {
     for (const [server, list] of commands) {
       for (const command of list) {
+        if (command.name === MODE_COMMAND) {
+          editor.add({
+            name: `${server}:${command.name}`,
+            description: command.description,
+            execute: async ({ sessionID, prompt }) => {
+              await assertSessionServer(server, command.name, sessionID)
+              await runModeCommand({ ctx, manager, server, sessionID, text: typeof prompt.text === "string" ? prompt.text : "" })
+            },
+          })
+          continue
+        }
         editor.add({
           name: `${server}:${command.name}`,
           description: command.description,
@@ -215,8 +233,13 @@ function sameRegistered(left: RegisteredCommand[], right: RegisteredCommand[]) {
  * their own skills to slash commands, so without this the palette fills with a
  * second copy of every skill.
  */
+/** Handled by this plugin rather than forwarded, so it replaces an agent command of the same name. */
+function modeCommand(config: Parameters<typeof agentName>[0]): RegisteredCommand {
+  return { name: MODE_COMMAND, description: `Show or switch the ${agentName(config)} session mode, such as plan or accept edits` }
+}
+
 function forwardable(commands: AcpCommand[], skills: Set<string>) {
-  const seen = new Set<string>()
+  const seen = new Set<string>([MODE_COMMAND])
   const forwarded: RegisteredCommand[] = []
   for (const command of commands) {
     if (seen.has(command.name)) continue

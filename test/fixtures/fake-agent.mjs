@@ -184,7 +184,22 @@ function handle(message) {
       send({
         jsonrpc: "2.0",
         id: message.id,
-        result: { sessionId, configOptions: process.argv.includes("--no-model-selector") ? [] : optionsFor(sessionId) },
+        result: {
+          sessionId,
+          configOptions: process.argv.includes("--no-model-selector") ? [] : optionsFor(sessionId),
+          ...(process.argv.includes("--modes")
+            ? {
+                modes: {
+                  currentModeId: "default",
+                  availableModes: [
+                    { id: "default", name: "Default", description: "Ask before edits" },
+                    { id: "acceptEdits", name: "Accept Edits" },
+                    { id: "plan", name: "Plan Mode" },
+                  ],
+                },
+              }
+            : {}),
+        },
       })
       if (!process.argv.includes("--commands-first")) advertiseCommands()
       return
@@ -265,6 +280,13 @@ function handle(message) {
             : block?.type === "resource" ? { type: "resource", mimeType: block.resource?.mimeType }
             : { type: block?.type, mimeType: block?.mimeType })
         update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: JSON.stringify(blocks) } })
+        return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
+      }
+
+      const switchTo = /^switch mode to (\S+)$/.exec(text)
+      if (switchTo) {
+        update(sessionId, { sessionUpdate: "current_mode_update", currentModeId: switchTo[1] })
+        update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "switched" } })
         return send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
       }
 
