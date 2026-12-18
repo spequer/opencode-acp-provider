@@ -309,6 +309,9 @@ export class AcpServerManager {
   private onCommands?: (server: string) => void
   /** Modes picked for a conversation, by `modeKey`. */
   private modeOverrides = new Map<string, string>()
+  private onSessionState?: (server: string, key: string) => void
+  /** The latest context occupancy each conversation's agent reported, by `modeKey`. */
+  private contextUsage = new Map<string, { used: number; size?: number }>()
   private onModels?: (server: string) => void
   private onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
   private unsolicitedTiming?: UnsolicitedTimingOptions
@@ -350,6 +353,8 @@ export class AcpServerManager {
     onModels?: (server: string) => void
     /** Called when an idle pooled session emits unsolicited post-turn agent activity. */
     onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
+    /** Called when what `sessionState` reports for a conversation may have changed. */
+    onSessionState?: (server: string, key: string) => void
     /** Override idle timers for unsolicited turns (primarily for testing). */
     unsolicitedTiming?: UnsolicitedTimingOptions
     /**
@@ -377,6 +382,7 @@ export class AcpServerManager {
     this.onCommands = input.onCommands
     this.discoverCommands = input.discoverCommands !== false
     this.onModels = input.onModels
+    this.onSessionState = input.onSessionState
     this.onUnsolicited = input.onUnsolicited
     this.unsolicitedTiming = input.unsolicitedTiming
     this.agents = input.agents ?? new AgentPool()
@@ -1189,12 +1195,14 @@ export class AcpServerManager {
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
         pooled.active += 1
         finishStarting()
+        this.observeState(pooled)
         pooled.history = "retained"
         const turnTools = new Map<string, TurnToolRecord>()
         const turn = pooled.client
           .prompt(pooled.sessionId, content, {
             owner: this,
             onUpdate: (update) => {
+              this.observeState(pooled, update)
               const mapped = this.trackAndRemapUpdate(pooled, update, turnTools)
               input.onUpdate?.(mapped)
             },
@@ -1207,6 +1215,7 @@ export class AcpServerManager {
           })
           .finally(() => {
             pooled.active = Math.max(0, pooled.active - 1)
+            this.observeState(pooled)
           })
         // `prompt` has already written the request, so the agent sees the cancel
         // after the prompt it belongs to.
@@ -1271,7 +1280,31 @@ export class AcpServerManager {
     }
     this.modeOverrides.set(modeKey(server, key), modeId)
     await Promise.all(this.pooledFor(server, key).map((pooled) => pooled.client.setMode(pooled.sessionId, modeId)))
+    this.onSessionState?.(server, key)
     return this.sessionModes(server, key)
+  }
+
+  /** Record what an update changes in `sessionState`, and report a change. Without an update, a turn started or ended. */
+  private observeState(pooled: PooledSession, update?: SessionUpdate) {
+    if (update?.sessionUpdate === "usage_update") {
+      const used = typeof update.used === "number" ? update.used : undefined
+      if (used === undefined) return
+      const size = typeof update.size === "number" ? update.size : undefined
+      this.contextUsage.set(modeKey(pooled.server, pooled.key), { used, ...(size !== undefined ? { size } : {}) })
+    } else if (update && update.sessionUpdate !== "current_mode_update") {
+      return
+    }
+    this.onSessionState?.(pooled.server, pooled.key)
+  }
+
+  /** What a client needs to show a conversation's ACP status. */
+  sessionState(server: string, key: string) {
+    return {
+      connected: this.pooledFor(server, key).length > 0,
+      busy: this.running(key),
+      modes: this.sessionModes(server, key) ?? null,
+      context: this.contextUsage.get(modeKey(server, key)) ?? null,
+    }
   }
 
   private onTurnFailed(poolKey: string, pooled: PooledSession, error: unknown) {
@@ -1387,6 +1420,7 @@ export class AcpServerManager {
       onUnsolicitedUpdate: (update: SessionUpdate) => {
         const pooled = this.pools.get(poolKey)
         if (!pooled || pooled.broken || pooled.sessionId !== sessionIdRef.id) return
+        this.observeState(pooled, update)
         this.handleUnsolicitedUpdate(state, pooled, update)
       },
       requestPermission: this.permissionHandler(state.config.id, sessionKey),

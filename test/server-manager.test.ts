@@ -101,6 +101,7 @@ function manager(
     agents?: AgentPool
     onModels?: (server: string) => void
     onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
+    onSessionState?: (server: string, key: string) => void
     unsolicitedTiming?: UnsolicitedTimingOptions
     discoverCommands?: boolean
   } = {},
@@ -121,6 +122,7 @@ function manager(
     agents: options.agents,
     onModels: options.onModels,
     onUnsolicited: options.onUnsolicited,
+    onSessionState: options.onSessionState,
     unsolicitedTiming: options.unsolicitedTiming,
     discoverCommands: options.discoverCommands,
   })
@@ -1269,6 +1271,35 @@ test("an agent without modes reports none", async () => {
     expect(turn.usage).toEqual({ contextUsed: 12, contextSize: 200 })
     await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
     expect(instance.sessionModes("fake", "chat")).toBeUndefined()
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("reports a conversation's ACP state and announces its changes", async () => {
+  const dir = await cwd()
+  const changes: string[] = []
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes"],
+    onSessionState: (server, key) => changes.push(`${server}/${key}`),
+  })
+  try {
+    await instance.initialize()
+    expect(instance.sessionState("fake", "chat")).toMatchObject({ connected: false, busy: false, context: null })
+    await instance.run({ server: "fake", prompt: "hello", key: "chat", sessionKey: "chat" })
+    expect(instance.sessionState("fake", "chat")).toEqual({
+      connected: true,
+      busy: false,
+      modes: expect.objectContaining({ currentModeId: "default" }),
+      context: { used: 12, size: 200 },
+    })
+    // Turn start, the usage update and turn end.
+    expect(changes.length).toBeGreaterThanOrEqual(3)
+    expect(new Set(changes)).toEqual(new Set(["fake/chat"]))
+    changes.length = 0
+    await instance.setSessionMode("fake", "chat", "plan")
+    expect(changes).toEqual(["fake/chat"])
   } finally {
     await instance.stop()
   }
