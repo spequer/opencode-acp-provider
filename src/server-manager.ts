@@ -17,7 +17,7 @@ import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
-import { promptBlocks, type AcpAttachment } from "./attachments.ts"
+import { promptBlocks, type AcpAttachment, type PromptCapabilities } from "./attachments.ts"
 import type { AcpTurnUsage } from "./acp-client.ts"
 import {
   isUnsolicitedActivity,
@@ -89,6 +89,12 @@ export interface AcpModelInfo {
   /** The agent's own effort for this model, as reported before any effort was set. */
   defaultEffort?: string
 }
+
+/**
+ * A plugin reload keeps the agent processes, and their clients, of the previous plugin build. One from before
+ * capability tracking has no `promptCapabilities`; treat it as text-only.
+ */
+const promptCapabilities = (client: AcpClient): PromptCapabilities => client.promptCapabilities ?? {}
 
 const modeKey = (server: string, key: string) => `${server}\u0000${key}`
 
@@ -971,7 +977,7 @@ export class AcpServerManager {
         try {
           if (mode) await client.setMode(session.sessionId, mode).catch(() => {})
           await this.applyEffort(state, client, session.sessionId, model, effort)
-          const content = await promptBlocks(prompt, input.attachments ?? [], client.promptCapabilities)
+          const content = await promptBlocks(prompt, input.attachments ?? [], promptCapabilities(client))
           return await client.prompt(session.sessionId, content, {
             owner: this,
             onUpdate: input.onUpdate,
@@ -1190,7 +1196,7 @@ export class AcpServerManager {
         const instructions = catalog?.instructions
         const system = typeof input.prompt === "string" ? undefined : input.prompt.system
         if (instructions && !system?.includes(instructions)) prompt = `${instructions}\n\n---\n\n${prompt}`
-        const content = await promptBlocks(prompt, input.attachments ?? [], pooled.client.promptCapabilities)
+        const content = await promptBlocks(prompt, input.attachments ?? [], promptCapabilities(pooled.client))
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
         pooled.active += 1
