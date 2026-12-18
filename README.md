@@ -367,9 +367,17 @@ OpenCode's external MCP servers. Configure any additional MCP servers directly i
 MCP configuration (for example, `agy mcp add` / `~/.gemini/config/mcp_config.json`) so the agent
 handles its own credentials and tool loading (such as Antigravity's native lazy loading).
 
+## Attachments
+
+Images and PDFs attached to a turn reach the agent. Each ACP model advertises `image` and `pdf` input, and the
+current turn's attachments go out as the content blocks the agent reports in its `promptCapabilities`: `image`
+blocks for images and `audio` blocks for audio. PDFs and any other attachments the agent does not take inline are
+saved to an owner-only temporary directory (`opencode-acp-attachments-*`, `0700` directory and `0600` files) and
+referenced in the prompt by path, which agents with file tools can open. Earlier turns replay as text, with an
+`[attachment: ...]` marker where a file was attached.
+
 ## Limits
 
-- Text-only prompt content; images and resource blocks are not forwarded yet.
 - ACP's `authenticate` method (OAuth-style sign-in) is unsupported, so an agent must be signed in
   before OpenCode starts it (e.g. its own `--login`, or a key in `env`).
 - MCP subagents are bounded by OpenCode's `experimental.subagent_depth` (default `1`); raise it for
