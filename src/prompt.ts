@@ -60,7 +60,17 @@ export function textOf(message: ChatMessage): string {
         })
         .join("\n")
       : ""
-  return user ? stripSystemBlocks(text) : text
+  if (user) return stripSystemBlocks(text)
+  // Replayed history keeps which tools an assistant turn called, not only its text.
+  const calls = (message as { tool_calls?: ReadonlyArray<{ function?: { name?: unknown; arguments?: unknown } }> }).tool_calls
+  if (!Array.isArray(calls) || calls.length === 0) return text
+  const lines = calls.map((call) => {
+    const name = typeof call?.function?.name === "string" ? call.function.name : "tool"
+    const raw = typeof call?.function?.arguments === "string" ? call.function.arguments : JSON.stringify(call?.function?.arguments ?? "")
+    const args = raw.length > 300 ? raw.slice(0, 300) + "…" : raw
+    return `[called ${name}] ${args}`
+  })
+  return text ? `${text}\n${lines.join("\n")}` : lines.join("\n")
 }
 
 const conversational = (message: ChatMessage) => message.role === "user" || message.role === "assistant"

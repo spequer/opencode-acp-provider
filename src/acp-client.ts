@@ -388,6 +388,8 @@ export class AcpClient {
       // POSIX: give the agent its own process group so wrappers such as
       // `npx` can be stopped together with the agent they launch.
       detached,
+      // Windows: the service has no console, so hide each agent's console window.
+      windowsHide: true,
     })
     this.child = child
     this.closed = false
