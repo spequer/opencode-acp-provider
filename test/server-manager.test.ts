@@ -1271,6 +1271,7 @@ test("returns the turn's context occupancy and token usage", async () => {
       outputTokens: 30,
       thoughtTokens: 8,
       cachedReadTokens: 40,
+      totalTokens: 120,
     })
   } finally {
     await instance.stop()
@@ -1391,7 +1392,7 @@ test("does not save a failed live mode switch for later replacement sessions", a
   }
 })
 
-test("surfaces failure when applying a deferred mode choice before prompting", async () => {
+test("surfaces failure when applying a deferred mode choice before prompting, and recovers on the next turn", async () => {
   const dir = await cwd()
   const rpcLog = join(dir, "rpc.jsonl")
   const { instance } = manager({
@@ -1404,8 +1405,51 @@ test("surfaces failure when applying a deferred mode choice before prompting", a
     await expect(
       instance.run({ server: "fake", prompt: "do not run in default", key: "chat", sessionKey: "chat" }),
     ).rejects.toThrow("mode plan rejected")
-    const prompts = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/prompt")
-    expect(prompts).toEqual([])
+    const promptsBefore = (await rpcRequests(rpcLog)).filter((request) => request.method === "session/prompt")
+    expect(promptsBefore).toEqual([])
+
+    // The rejected deferred override is cleared so the next prompt can proceed.
+    const next = await instance.run({ server: "fake", prompt: "recovered", key: "chat", sessionKey: "chat" })
+    expect(next.text).toBe("got:recovered")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("default")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("rejects setSessionMode when the agent has not reported any session modes", async () => {
+  const dir = await cwd()
+  const { instance } = manager({ defaultCwd: dir })
+  try {
+    await instance.initialize()
+    await expect(instance.setSessionMode("fake", "chat", "plan")).rejects.toThrow("has not reported any session modes yet")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("applies a mode switch requested while the ACP session is still opening before the first prompt", async () => {
+  const dir = await cwd()
+  const rpcLog = join(dir, "rpc.jsonl")
+  const { instance } = manager({
+    defaultCwd: dir,
+    agentArgs: ["--modes", "--delay-new-session", "120", "--rpc-log", rpcLog],
+  })
+  try {
+    await instance.initialize()
+    const turnPromise = instance.run({ server: "fake", prompt: "first", key: "chat", sessionKey: "chat" })
+    await wait(30)
+    const modePromise = instance.setSessionMode("fake", "chat", "plan")
+    const [turn, modes] = await Promise.all([turnPromise, modePromise])
+    expect(turn.text).toBe("got:first")
+    expect(modes?.currentModeId).toBe("plan")
+    expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+
+    const methods = (await rpcRequests(rpcLog)).map((request) => request.method)
+    const setModeIdx = methods.indexOf("session/set_mode")
+    const promptIdx = methods.indexOf("session/prompt")
+    expect(setModeIdx).toBeGreaterThan(-1)
+    expect(setModeIdx).toBeLessThan(promptIdx)
   } finally {
     await instance.stop()
   }
@@ -1429,6 +1473,51 @@ test("records an explicit selection of the already-active mode without a redunda
     await instance.run({ server: "fake", prompt: "still plan", key: "chat", sessionKey: "chat" })
     expect((await setModes()).map((request) => request.params?.modeId)).toEqual(["plan"])
     expect(instance.sessionModes("fake", "chat")?.currentModeId).toBe("plan")
+  } finally {
+    await instance.stop()
+  }
+})
+
+test("announces disconnection on pool eviction and idle state after a background continuation finishes", async () => {
+  const dir = await cwd()
+  const snapshots: Array<{ key: string; connected: boolean; busy: boolean }> = []
+  const woken: Array<{ token: string; text: string }> = []
+  let instance!: AcpServerManager
+  instance = manager({
+    defaultCwd: dir,
+    maxSessions: 1,
+    unsolicitedTiming: { awaitingResponseMs: 300, postUsageMs: 30, messageIdleMs: 120 },
+    onUnsolicited: (turn) => woken.push(turn),
+    onSessionState: (server, key) => {
+      const state = instance.sessionState(server, key)
+      snapshots.push({ key, connected: state.connected, busy: state.busy })
+    },
+  }).instance
+  try {
+    await instance.initialize()
+    await instance.run({ server: "fake", key: "ses_bg", sessionKey: "ses_bg", prompt: "background-shell" })
+    expect(await until(() => woken.length === 1)).toBe(true)
+
+    snapshots.length = 0
+    await instance.run({
+      server: "fake",
+      key: "ses_bg",
+      sessionKey: "ses_bg",
+      prompt: { fresh: woken[0]!.text, reused: woken[0]!.text },
+      continuation: woken[0]!.token,
+    })
+    const bgEvents = snapshots.filter((item) => item.key === "ses_bg")
+    expect(bgEvents.some((item) => item.busy)).toBe(true)
+    expect(bgEvents.at(-1)).toEqual({ key: "ses_bg", connected: true, busy: false })
+
+    // Evicting ses_bg publishes connected: false for ses_bg.
+    snapshots.length = 0
+    await instance.run({ server: "fake", key: "other", sessionKey: "other", prompt: "evict" })
+    expect(snapshots.filter((item) => item.key === "ses_bg").at(-1)).toEqual({
+      key: "ses_bg",
+      connected: false,
+      busy: false,
+    })
   } finally {
     await instance.stop()
   }
