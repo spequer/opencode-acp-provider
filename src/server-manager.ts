@@ -5,8 +5,11 @@ import {
   AcpClient,
   isAcpError,
   type AcpCommand,
+  type AcpElicitationRequest,
+  type AcpElicitationResponse,
   type AcpMcpServer,
   type AcpSessionModes,
+  type ElicitationHandler,
   type SessionUpdate,
   type PermissionHandler,
 } from "./acp-client.ts"
@@ -69,6 +72,12 @@ export interface AcpServerConfig {
   meta?: Record<string, unknown>
   /** Auto-approve ACP permission requests. Defaults to true. */
   autoApprove?: boolean
+  /**
+   * Ask the agent's form elicitations (Antigravity's `ask_question`) through
+   * OpenCode's question UI. Defaults to true; set false to keep the agent from
+   * sending them.
+   */
+  elicitation?: boolean
   /** Expose OpenCode's skills through the agent's native skill discovery. Defaults to true. */
   skills?: boolean
   /** Disable this server without removing its configuration. */
@@ -143,6 +152,15 @@ export interface AcpPermissionInput {
 }
 
 export type PermissionResolver = (input: AcpPermissionInput) => Promise<boolean>
+
+export interface AcpElicitationInput {
+  server: string
+  sessionKey: string
+  request: AcpElicitationRequest
+  signal: AbortSignal
+}
+
+export type ElicitationResolver = (input: AcpElicitationInput) => Promise<AcpElicitationResponse>
 
 export type LogFn = (level: "debug" | "info" | "warn" | "error", message: string) => void
 
@@ -303,6 +321,7 @@ function processRuns(pid: number): boolean {
 export class AcpServerManager {
   readonly servers = new Map<string, AcpServerState>()
   private permissionResolver?: PermissionResolver
+  private elicitationResolver?: ElicitationResolver
   private log: LogFn
   private defaultCwd: string
   private pools = new Map<string, PooledSession>()
@@ -352,6 +371,8 @@ export class AcpServerManager {
     servers: AcpServerConfig[]
     defaultCwd: string
     requestPermission?: PermissionResolver
+    /** Answers form elicitations; without it agents are not offered elicitation. */
+    requestElicitation?: ElicitationResolver
     mcp?: McpProvider
     /** Persisted ACP session ids, so a restarted agent can resume its conversation. */
     sessions?: AcpSessionStore
@@ -389,6 +410,7 @@ export class AcpServerManager {
   }) {
     this.defaultCwd = input.defaultCwd
     this.permissionResolver = input.requestPermission
+    this.elicitationResolver = input.requestElicitation
     this.mcp = input.mcp
     this.sessions = input.sessions
     this.log = input.log ?? (() => {})
@@ -568,6 +590,7 @@ export class AcpServerManager {
         (this.ownsAgents || (!isAbsolute(command) && /[\\/]/.test(command)) ? this.defaultCwd : homedir()),
       scope: this.ownsAgents ? config.id : undefined,
       autoApprove: config.autoApprove !== false,
+      elicitation: config.elicitation !== false && this.elicitationResolver !== undefined,
       requestTimeoutMs: this.requestTimeoutMs,
       promptTimeoutMs: this.promptTimeoutMs,
       allowPathsOutsideCwd: this.allowPathsOutsideCwd,
@@ -984,6 +1007,7 @@ export class AcpServerManager {
           additionalDirectories: this.sessionDirectories(state.config, client),
           owner: this,
           onCommands: (commands) => this.recordCommands(state, commands),
+          requestElicitation: this.elicitationHandler(input.server, input.sessionKey),
         })
         if (this.disposed) {
           await client.closeSession(session.sessionId, this).catch(() => {})
@@ -1539,6 +1563,7 @@ export class AcpServerManager {
         this.handleUnsolicitedUpdate(state, pooled, update)
       },
       requestPermission: this.permissionHandler(state.config.id, sessionKey),
+      requestElicitation: this.elicitationHandler(state.config.id, sessionKey),
       onPermissionChange: (delta: 1 | -1) => {
         const pooled = this.pools.get(poolKey)
         const active = pooled?.activeUnsolicited
@@ -1763,6 +1788,12 @@ export class AcpServerManager {
       pooled.pending = Math.max(0, pooled.pending - 1)
       pooled.lastUsed = Date.now()
     }
+  }
+
+  private elicitationHandler(server: string, sessionKey: string | undefined): ElicitationHandler | undefined {
+    const resolver = this.elicitationResolver
+    if (!resolver || !sessionKey) return undefined
+    return (request, signal) => resolver({ server, sessionKey, request, signal })
   }
 
   private permissionHandler(server: string, sessionKey: string | undefined): PermissionHandler | undefined {
