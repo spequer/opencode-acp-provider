@@ -735,8 +735,9 @@ export class AcpServerManager {
     }
     // The catalog may first appear here, and the mode command is listed only once it is known.
     this.recordModes(state, pooled.client, session.sessionId)
+    let choiceKnown: boolean
     try {
-      await this.applySessionMode(pooled.server, pooled.key, pooled.client, session.sessionId, state.config.mode)
+      choiceKnown = await this.applySessionMode(pooled.server, pooled.key, pooled.client, session.sessionId, state.config.mode)
       await this.applyEffort(state, pooled.client, session.sessionId, selection.model, selection.effort)
     } catch (error) {
       lease?.release()
@@ -753,8 +754,8 @@ export class AcpServerManager {
     }
     const oldSession = pooled.sessionId
     pooled.sessionId = session.sessionId
-    // The replacement applied the conversation's current choice itself, unless the store is still unreadable.
-    pooled.storedModePending = Boolean(this.sessions) && !this.modeOverridesLoaded.has(modeKey(pooled.server, pooled.key))
+    // The replacement applied the stored choice itself when it could read it; otherwise it is still pending.
+    pooled.storedModePending = !choiceKnown
     pooled.history = "fresh"
     pooled.selection = selection
     pooled.mcpScope = catalog?.scope
@@ -1128,6 +1129,7 @@ export class AcpServerManager {
           let lease: McpLease | undefined
           let session: { sessionId: string } | undefined
           let reused = false
+          let storedModeKnown = false
           try {
             if (eviction) await eviction
             this.assertLive()
@@ -1192,7 +1194,7 @@ export class AcpServerManager {
             }
             // Record the catalog first, so a failure below still leaves the mode command usable.
             this.recordModes(state, client, session.sessionId)
-            await this.applySessionMode(input.server, input.key!, client, session.sessionId, state.config.mode)
+            storedModeKnown = await this.applySessionMode(input.server, input.key!, client, session.sessionId, state.config.mode)
             // A restored session keeps its old model, so put the requested one back.
             if (reused && model) {
               await client.setModel(session.sessionId, model, state.modelConfigID)
@@ -1236,7 +1238,7 @@ export class AcpServerManager {
             backgroundTools: new Map(),
             backgroundProcesses: new Map(),
             pendingContinuations: new Map(),
-            storedModePending: Boolean(this.sessions) && !this.modeOverridesLoaded.has(k),
+            storedModePending: !storedModeKnown,
           }
           this.pools.set(poolKey, created)
           if (this.negotiating.get(poolKey) === negotiating) this.negotiating.delete(poolKey)
@@ -1495,15 +1497,21 @@ export class AcpServerManager {
     }
   }
 
+  /**
+   * Put a session in the conversation's mode. Returns whether the stored choice was known when deciding;
+   * when it was not, the session got the server default and the choice is still to be applied.
+   */
   private async applySessionMode(
     server: string,
     key: string,
     client: AcpClient,
     sessionId: string,
     configMode?: string,
-  ) {
+  ): Promise<boolean> {
     const k = modeKey(server, key)
     const override = await this.loadModeOverride(k)
+    // Taken now: a read elsewhere can mark the choice loaded later, after this session got the default.
+    const choiceKnown = !this.sessions || this.modeOverridesLoaded.has(k)
     if (override) {
       if (clientModes(client, sessionId)?.currentModeId !== override) {
         try {
@@ -1517,7 +1525,7 @@ export class AcpServerManager {
           throw error
         }
       }
-      return
+      return choiceKnown
     }
     // The server default is best effort, but a dead agent must not leave a session that looks usable.
     if (configMode) {
@@ -1525,6 +1533,7 @@ export class AcpServerManager {
         if (!agentRefused(error)) throw error
       })
     }
+    return choiceKnown
   }
 
   /**
