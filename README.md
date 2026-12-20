@@ -237,7 +237,7 @@ token per ACP session. Every tool is a 1:1 wrapper:
 
 The wrapped builtins (`subagent`, `question`, `todowrite`) assert their own permissions; when
 `question` opens its form through the local server's form API instead, the plugin asserts the
-`question` permission (resource `*`) first. The `automation_*` tools assert the permission of OpenCode's native tool of the same name (resource `*`), so a rule that denies `automation_create` covers ACP agents too. The
+`question` permission (resource `*`) first. The `automation_*` tools assert the permission of OpenCode's native tool of the same name (resource `*`), so a rule that denies `automation_create` covers ACP agents too. Cancelling a call while its approval prompt is open settles the call at once, but the prompt stays until it is answered or dismissed, since the plugin API cannot withdraw it; an approval given after the cancel changes nothing. The
 `session_*` tools are normally client-only, so they assert a `session` permission on the target id:
 reads default to the calling session, while reading another session, `session_wait`, `session_prompt`,
 and `session_interrupt` need permission for that id, and `session_list` and `session_create` assert
