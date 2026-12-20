@@ -23,6 +23,7 @@ import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
 import { runSetup } from "./setup.ts"
 import { promptBlocks, supportsEmbeddedPdf, type AcpAttachment, type PromptCapabilities } from "./attachments.ts"
 import type { AcpTurnUsage } from "./acp-client.ts"
+import { effectiveTurnCap } from "./turn-cap.ts"
 import {
   isUnsolicitedActivity,
   unsolicitedSummary,
@@ -605,7 +606,7 @@ export class AcpServerManager {
       autoApprove: config.autoApprove !== false,
       elicitation: config.elicitation !== false && this.elicitationResolver !== undefined,
       requestTimeoutMs: this.requestTimeoutMs,
-      promptTimeoutMs: config.promptTimeoutMs ?? this.promptTimeoutMs,
+      promptTimeoutMs: effectiveTurnCap(this.promptTimeoutMs, config.promptTimeoutMs),
       allowPathsOutsideCwd: this.allowPathsOutsideCwd,
       maxFileBytes: this.maxFileBytes,
     }
@@ -1837,11 +1838,13 @@ export class AcpServerManager {
     const turnTools = new Map<string, TurnToolRecord>()
     const mapped = this.trackAndRemapUpdate(pooled, update, turnTools)
     const { description, text: summaryText } = unsolicitedSummary(mapped, background, agentName(state.config))
+    const turnCap = effectiveTurnCap(this.promptTimeoutMs, state.config.promptTimeoutMs)
     const turn = new UnsolicitedTurn({
       description,
       text: summaryText,
       timing: {
-        maxTurnMs: state.config.promptTimeoutMs ?? this.promptTimeoutMs,
+        // Only when set: an explicit undefined would replace UnsolicitedTurn's own default with no cap.
+        ...(turnCap !== undefined ? { maxTurnMs: turnCap } : {}),
         // Codex reports a background command's end but never answers it on
         // its own, so a long wait for its reply only keeps the session busy.
         ...(pooled.client.agentName === CODEX_AGENT ? { awaitingResponseMs: NO_REPLY_AWAIT_MS } : {}),
