@@ -79,6 +79,8 @@ export interface AcpServerConfig {
    * sending them.
    */
   elicitation?: boolean
+  /** How long one ACP turn of this agent may run, overriding the plugin's `promptTimeoutMs`. */
+  promptTimeoutMs?: number
   /** Expose OpenCode's skills through the agent's native skill discovery. Defaults to true. */
   skills?: boolean
   /** Disable this server without removing its configuration. */
@@ -603,7 +605,7 @@ export class AcpServerManager {
       autoApprove: config.autoApprove !== false,
       elicitation: config.elicitation !== false && this.elicitationResolver !== undefined,
       requestTimeoutMs: this.requestTimeoutMs,
-      promptTimeoutMs: this.promptTimeoutMs,
+      promptTimeoutMs: config.promptTimeoutMs ?? this.promptTimeoutMs,
       allowPathsOutsideCwd: this.allowPathsOutsideCwd,
       maxFileBytes: this.maxFileBytes,
     }
@@ -1839,7 +1841,7 @@ export class AcpServerManager {
       description,
       text: summaryText,
       timing: {
-        maxTurnMs: this.promptTimeoutMs,
+        maxTurnMs: state.config.promptTimeoutMs ?? this.promptTimeoutMs,
         // Codex reports a background command's end but never answers it on
         // its own, so a long wait for its reply only keeps the session busy.
         ...(pooled.client.agentName === CODEX_AGENT ? { awaitingResponseMs: NO_REPLY_AWAIT_MS } : {}),

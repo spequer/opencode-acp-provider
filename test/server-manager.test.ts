@@ -2264,3 +2264,20 @@ test("announces disconnection on pool eviction and idle state after a background
     await instance.stop()
   }
 })
+
+test("a server's promptTimeoutMs overrides the plugin-level one", async () => {
+  const dir = await cwd()
+  const instance = new AcpServerManager({
+    servers: [{ id: "fake", command: [process.execPath, agent], promptTimeoutMs: 300 }],
+    defaultCwd: dir,
+    agents: agentPool(),
+    promptTimeoutMs: 60_000,
+  })
+  try {
+    await instance.initialize()
+    await expect(instance.run({ server: "fake", prompt: "hang", key: "chat", sessionKey: "chat" }))
+      .rejects.toThrow('ACP request "session/prompt" timed out after 300ms')
+  } finally {
+    await instance.stop()
+  }
+})

@@ -7,6 +7,7 @@ import type { Plugin } from "@opencode/plugin"
 import { Schema } from "effect"
 import packageJson from "../package.json" with { type: "json" }
 import type { AcpMcpServer } from "./acp-client.ts"
+import { AUTOMATION_INSTRUCTION, AUTOMATION_TOOLS, automationTools } from "./automation-tools.ts"
 import { backstopSession, type BackstopSession } from "./backstop.ts"
 import { QuestionDeniedError } from "./elicitation.ts"
 import type { AcpServerConfig, LogFn, McpCatalog, McpLease } from "./server-manager.ts"
@@ -45,6 +46,7 @@ const TOOL_ORDER = [
   "session_interrupt",
   "worktree_create",
   "worktree_remove",
+  ...AUTOMATION_TOOLS,
 ]
 
 async function isSubagent(ctx: Ctx, id: string) {
@@ -618,6 +620,7 @@ function buildInstructions(tools: McpTool[]) {
       "It returns at once and reports back with a <subagent> message when the child goes idle; do not poll it.",
     )
   }
+  if (names.has("automation_create")) lines.push(AUTOMATION_INSTRUCTION)
   lines.push(
     "If a tool above seems missing it may just be deferred: look it up under the `opencode` MCP namespace using your client's tool search before concluding it is unavailable.",
   )
@@ -1119,6 +1122,10 @@ async function buildTools(
       },
     },
   )
+
+  for (const tool of automationTools(ctx, sessionKey)) {
+    tools.push({ ...tool, call: async (args, signal) => toMcpResult(await tool.call(args, signal)) })
+  }
 
   return tools
 }
