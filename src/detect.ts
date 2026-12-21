@@ -1,5 +1,5 @@
 import { accessSync, constants, readFileSync, statSync } from "node:fs"
-import { join } from "node:path"
+import { posix, win32 } from "node:path"
 import type { AcpServerConfig } from "./server-manager.ts"
 
 /** What detection reads from the machine, so tests can supply their own. */
@@ -55,48 +55,66 @@ export function defaultDetectEnv(): DetectEnv {
   }
 }
 
-function pathDirs(env: DetectEnv) {
-  return env.path.split(env.platform === "win32" ? ";" : ":").filter(Boolean)
-}
+/** A Windows path with a drive letter or a UNC share; `\tools` is relative to the current drive. */
+const FULL_WINDOWS_PATH = /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i
 
-/** The first `name` on PATH that can be run as is: `name.exe` on Windows, `name` elsewhere. */
-function findExecutable(env: DetectEnv, name: string) {
-  const file = env.platform === "win32" ? `${name}.exe` : name
-  for (const dir of pathDirs(env)) {
-    const candidate = join(dir, file)
-    if (env.isExecutable(candidate)) return candidate
+/**
+ * PATH directories in order. Only fully qualified ones count: a relative entry would resolve against the service's
+ * working directory (or drive) here but against the session's when the agent is spawned, so they could name
+ * different files.
+ */
+function pathDirs(env: DetectEnv) {
+  const windows = env.platform === "win32"
+  const dirs: string[] = []
+  for (const raw of env.path.split(windows ? win32.delimiter : posix.delimiter)) {
+    // Windows allows a PATH entry wrapped in quotes.
+    const dir = windows ? raw.trim().replace(/^"(.*)"$/, "$1") : raw
+    if (!dir || !(windows ? FULL_WINDOWS_PATH.test(dir) : posix.isAbsolute(dir))) continue
+    if (!dirs.includes(dir)) dirs.push(dir)
   }
-  return undefined
+  return dirs
 }
 
 /**
- * On Windows an npm-installed adapter is a `.cmd` shim, which cannot be spawned without a shell. Run its package's
- * entry script with node instead, the same launch a hand-written server entry uses there.
+ * `dir` with `parts` appended. The PATH directory is kept as written rather than normalized, so `..` after a
+ * symlink resolves on the file system the way the shell would.
  */
-function findNpmEntry(env: DetectEnv, agent: KnownAgent) {
-  if (!agent.npm) return undefined
-  const node = findExecutable(env, "node")
-  if (!node) return undefined
-  for (const dir of pathDirs(env)) {
-    if (!env.isExecutable(join(dir, `${agent.bin}.cmd`))) continue
-    const packageDir = join(dir, "node_modules", ...agent.npm.split("/"))
-    const manifest = env.readJson(join(packageDir, "package.json")) as { bin?: unknown } | undefined
+function inDir(env: DetectEnv, dir: string, ...parts: string[]) {
+  const separator = env.platform === "win32" ? "\\" : "/"
+  const path = env.platform === "win32" ? win32 : posix
+  const trimmed = dir.replace(env.platform === "win32" ? /[\\/]+$/ : /\/+$/, "")
+  return `${trimmed}${separator}${path.join(...parts)}`
+}
+
+/**
+ * The launch for `agent` from the first PATH directory that provides it: the executable itself, or on Windows an
+ * npm `.cmd` shim, which cannot be spawned without a shell, run as `node <entry>` the way the shim would, preferring
+ * the `node.exe` next to the shim as the shim does.
+ */
+function findAgent(env: DetectEnv, agent: KnownAgent, dirs: string[]) {
+  const node = () => dirs.map((dir) => inDir(env, dir, "node.exe")).find(env.isExecutable)
+  for (const dir of dirs) {
+    const executable = inDir(env, dir, env.platform === "win32" ? `${agent.bin}.exe` : agent.bin)
+    if (env.isExecutable(executable)) return [executable]
+    if (env.platform !== "win32" || !agent.npm || !env.isExecutable(inDir(env, dir, `${agent.bin}.cmd`))) continue
+    const packageParts = ["node_modules", ...agent.npm.split("/")]
+    const manifest = env.readJson(inDir(env, dir, ...packageParts, "package.json")) as { bin?: unknown } | undefined
     const bin = typeof manifest?.bin === "string" ? manifest.bin : (manifest?.bin as Record<string, unknown> | undefined)?.[agent.bin]
     if (typeof bin !== "string") continue
-    const entry = join(packageDir, bin)
-    if (env.isExecutable(entry)) return [node, entry]
+    const entry = inDir(env, dir, ...packageParts, bin)
+    const runtime = [inDir(env, dir, "node.exe")].find(env.isExecutable) ?? node()
+    if (env.isExecutable(entry) && runtime) return [runtime, entry]
   }
   return undefined
 }
 
 /** ACP agents installed on this machine, as server entries with default settings. */
 export function detectAgents(env: DetectEnv = defaultDetectEnv()): AcpServerConfig[] {
+  const dirs = pathDirs(env)
   const found: AcpServerConfig[] = []
   for (const agent of KNOWN_AGENTS) {
-    const executable = findExecutable(env, agent.bin)
-    const launch = executable ? [executable] : env.platform === "win32" ? findNpmEntry(env, agent) : undefined
-    if (!launch) continue
-    found.push({ id: agent.id, name: agent.name, command: [...launch, ...agent.args] })
+    const launch = findAgent(env, agent, dirs)
+    if (launch) found.push({ id: agent.id, name: agent.name, command: [...launch, ...agent.args] })
   }
   return found
 }
