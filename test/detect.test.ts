@@ -2,9 +2,21 @@ import { expect, test } from "bun:test"
 import { win32 } from "node:path"
 import { detectAgents, resolveServers, type DetectEnv } from "../src/detect.ts"
 
-function env(platform: NodeJS.Platform, path: string, files: string[], json: Record<string, unknown> = {}): DetectEnv {
+function env(
+  platform: NodeJS.Platform,
+  path: string,
+  files: string[],
+  json: Record<string, unknown> = {},
+  links: Record<string, string> = {},
+): DetectEnv {
   const present = new Set(files)
-  return { platform, path, isExecutable: (file) => present.has(file), readJson: (file) => json[file] }
+  return {
+    platform,
+    path,
+    isExecutable: (file) => present.has(file),
+    realPath: (file) => links[file] ?? file,
+    readJson: (file) => json[file],
+  }
 }
 
 test("finds agents on a POSIX PATH and adds each one's ACP arguments", () => {
@@ -12,7 +24,7 @@ test("finds agents on a POSIX PATH and adds each one's ACP arguments", () => {
     "/home/me/.local/bin/agy",
     "/usr/bin/claude-agent-acp",
     "/usr/bin/grok",
-  ]))
+  ], {}, { "/usr/bin/grok": "/home/me/.grok/downloads/grok-1.0.116-linux-x86_64" }))
   expect(found).toEqual([
     { id: "claude", name: "Claude Code (ACP)", command: ["/usr/bin/claude-agent-acp"] },
     { id: "agy", name: "Antigravity (ACP)", command: ["/home/me/.local/bin/agy", "acp", "--process-per-session"] },
@@ -21,11 +33,11 @@ test("finds agents on a POSIX PATH and adds each one's ACP arguments", () => {
 })
 
 test("ignores relative PATH entries, which would resolve differently when the agent is spawned", () => {
-  expect(detectAgents(env("linux", "tools:.:/opt/bin", ["tools/agy", "agy", "/opt/bin/grok"]))).toEqual([
-    { id: "grok", name: "Grok (ACP)", command: ["/opt/bin/grok", "agent", "stdio"] },
+  expect(detectAgents(env("linux", "tools:.:/opt/bin", ["tools/agy", "agy", "/opt/bin/codex-acp"]))).toEqual([
+    { id: "codex", name: "Codex (ACP)", command: ["/opt/bin/codex-acp"] },
   ])
-  expect(detectAgents(env("win32", "tools;C:\\bin", [win32.join("tools", "agy.exe"), "C:\\bin\\grok.exe"]))).toEqual([
-    { id: "grok", name: "Grok (ACP)", command: ["C:\\bin\\grok.exe", "agent", "stdio"] },
+  expect(detectAgents(env("win32", "tools;C:\\bin", [win32.join("tools", "agy.exe"), "C:\\bin\\codex-acp.exe"]))).toEqual([
+    { id: "codex", name: "Codex (ACP)", command: ["C:\\bin\\codex-acp.exe"] },
   ])
 })
 
@@ -33,16 +45,16 @@ test("on Windows accepts drive and UNC paths but not ones relative to the curren
   const found = detectAgents(env("win32", "\\tools;/tools;\\\\server\\share\\bin", [
     "\\tools\\agy.exe",
     "/tools\\agy.exe",
-    "\\\\server\\share\\bin\\grok.exe",
+    "\\\\server\\share\\bin\\codex-acp.exe",
   ]))
-  expect(found).toEqual([{ id: "grok", name: "Grok (ACP)", command: ["\\\\server\\share\\bin\\grok.exe", "agent", "stdio"] }])
+  expect(found).toEqual([{ id: "codex", name: "Codex (ACP)", command: ["\\\\server\\share\\bin\\codex-acp.exe"] }])
 })
 
 test("keeps PATH directories as written: different case, and .. after a possible symlink", () => {
   expect(detectAgents(env("win32", "C:\\tools\\Bin;C:\\tools\\bin", ["C:\\tools\\bin\\agy.exe"]))[0]?.command[0])
     .toBe("C:\\tools\\bin\\agy.exe")
-  expect(detectAgents(env("linux", "/opt/link/../bin/", ["/opt/link/../bin/grok"]))[0]?.command[0])
-    .toBe("/opt/link/../bin/grok")
+  expect(detectAgents(env("linux", "/opt/link/../bin/", ["/opt/link/../bin/codex-acp"]))[0]?.command[0])
+    .toBe("/opt/link/../bin/codex-acp")
 })
 
 const npm = "C:\\Users\\me\\AppData\\Roaming\\npm"
@@ -91,6 +103,46 @@ test("on Windows skips an npm adapter when no node.exe can run it", () => {
   }))).toEqual([])
 })
 
+test("passes over a packaged log parser named grok and finds Grok Build later on PATH", () => {
+  const files = ["/bin/grok", "/usr/bin/grok", "/opt/homebrew/bin/grok", "/home/me/.local/bin/grok"]
+  const links = {
+    "/bin/grok": "/usr/bin/grok",
+    "/opt/homebrew/bin/grok": "/opt/homebrew/Cellar/grok/1.20110708.1/bin/grok",
+    "/home/me/.local/bin/grok": "/home/me/.grok/downloads/grok-1.0.116-linux-x86_64",
+  }
+  const commands = (path: string) => detectAgents(env("linux", path, files, {}, links)).map((server) => server.command)
+  expect(commands("/bin:/usr/bin:/opt/homebrew/bin:/home/me/.local/bin")).toEqual([["/home/me/.local/bin/grok", "agent", "stdio"]])
+  expect(commands("/bin:/usr/bin:/opt/homebrew/bin")).toEqual([])
+})
+
+test("finds Grok Build wherever its installers put it", () => {
+  for (const [bin, real] of [
+    ["/opt/homebrew/bin", "/opt/homebrew/Caskroom/grok-build/1.0.116/grok"],
+    ["/usr/local/bin", "/usr/local/lib/node_modules/@xai-official/grok/bin/grok-native"],
+    ["/opt/tools/grok/bin", "/opt/tools/grok/bin/grok"],
+    ["/usr/bin", "/opt/grok/grok"],
+  ] as const) {
+    const executable = `${bin}/grok`
+    expect(detectAgents(env("linux", bin, [executable], {}, { [executable]: real }))[0]?.command).toEqual([executable, "agent", "stdio"])
+  }
+  const winget = "C:\\Users\\me\\AppData\\Local\\Microsoft\\WinGet\\Links"
+  expect(detectAgents(env("win32", winget, [win32.join(winget, "grok.exe")]))[0]?.command)
+    .toEqual([win32.join(winget, "grok.exe"), "agent", "stdio"])
+})
+
+test("on Windows runs the npm install of Grok Build with node", () => {
+  const pkg = win32.join(npm, "node_modules", "@xai-official", "grok")
+  const node = "C:\\Program Files\\nodejs\\node.exe"
+  const found = detectAgents(env("win32", `${npm};C:\\Program Files\\nodejs`, [
+    node,
+    win32.join(npm, "grok.cmd"),
+    win32.join(pkg, "bin", "grok"),
+  ], { [win32.join(pkg, "package.json")]: { bin: { grok: "bin/grok" } } }))
+  expect(found).toEqual([
+    { id: "grok", name: "Grok (ACP)", command: [node, win32.join(pkg, "bin", "grok"), "agent", "stdio"] },
+  ])
+})
+
 test("detects only when no servers are configured, unless autoDetect says otherwise", () => {
   const detected = [
     { id: "claude", command: ["claude-agent-acp"] },
@@ -103,4 +155,12 @@ test("detects only when no servers are configured, unless autoDetect says otherw
   expect(resolveServers([], false, () => detected)).toEqual([])
   // A configured id wins over the detected agent with the same id.
   expect(resolveServers(configured, true, () => detected)).toEqual([...configured, detected[1]!])
+})
+
+test("skips unusable server entries, which claim no id", () => {
+  const detected = [{ id: "claude", command: ["claude-agent-acp"] }]
+  const unusable = [null, { id: "claude" }] as never
+  expect(resolveServers(unusable, true, () => detected)).toEqual(detected)
+  // A list that was written, even wrongly, is not the zero-configuration case.
+  expect(resolveServers(unusable, undefined, () => detected)).toEqual([])
 })

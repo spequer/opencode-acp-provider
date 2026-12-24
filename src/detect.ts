@@ -1,4 +1,4 @@
-import { accessSync, constants, readFileSync, statSync } from "node:fs"
+import { accessSync, constants, readFileSync, realpathSync, statSync } from "node:fs"
 import { posix, win32 } from "node:path"
 import type { AcpServerConfig } from "./server-manager.ts"
 
@@ -8,6 +8,8 @@ export interface DetectEnv {
   path: string
   /** True for a file the current user may run. */
   isExecutable: (file: string) => boolean
+  /** The file behind any symlinks. */
+  realPath: (file: string) => string
   readJson: (file: string) => unknown
 }
 
@@ -19,6 +21,8 @@ interface KnownAgent {
   args: string[]
   /** npm package that provides `bin`, so a Windows `.cmd` shim can be run as `node <entry>`. */
   npm?: string
+  /** Matches the real path of unrelated programs that share the name. */
+  unrelated?: RegExp
 }
 
 /**
@@ -29,7 +33,15 @@ const KNOWN_AGENTS: KnownAgent[] = [
   { id: "claude", name: "Claude Code (ACP)", bin: "claude-agent-acp", args: [], npm: "@agentclientprotocol/claude-agent-acp" },
   { id: "codex", name: "Codex (ACP)", bin: "codex-acp", args: [], npm: "@agentclientprotocol/codex-acp" },
   { id: "agy", name: "Antigravity (ACP)", bin: "agy", args: ["acp", "--process-per-session"] },
-  { id: "grok", name: "Grok (ACP)", bin: "grok", args: ["agent", "stdio"] },
+  {
+    id: "grok",
+    name: "Grok (ACP)",
+    bin: "grok",
+    args: ["agent", "stdio"],
+    npm: "@xai-official/grok",
+    // Linux distributions and a Homebrew formula package a log parser under this name. Grok Build installs elsewhere.
+    unrelated: /^\/usr\/bin\/grok$|\/Cellar\/grok\//,
+  },
 ]
 
 export function defaultDetectEnv(): DetectEnv {
@@ -43,6 +55,13 @@ export function defaultDetectEnv(): DetectEnv {
         return true
       } catch {
         return false
+      }
+    },
+    realPath: (file) => {
+      try {
+        return realpathSync(file)
+      } catch {
+        return file
       }
     },
     readJson: (file) => {
@@ -95,7 +114,7 @@ function findAgent(env: DetectEnv, agent: KnownAgent, dirs: string[]) {
   const node = () => dirs.map((dir) => inDir(env, dir, "node.exe")).find(env.isExecutable)
   for (const dir of dirs) {
     const executable = inDir(env, dir, env.platform === "win32" ? `${agent.bin}.exe` : agent.bin)
-    if (env.isExecutable(executable)) return [executable]
+    if (env.isExecutable(executable) && !agent.unrelated?.test(env.realPath(executable))) return [executable]
     if (env.platform !== "win32" || !agent.npm || !env.isExecutable(inDir(env, dir, `${agent.bin}.cmd`))) continue
     const packageParts = ["node_modules", ...agent.npm.split("/")]
     const manifest = env.readJson(inDir(env, dir, ...packageParts, "package.json")) as { bin?: unknown } | undefined
@@ -122,15 +141,16 @@ export function detectAgents(env: DetectEnv = defaultDetectEnv()): AcpServerConf
 /**
  * The servers to run: the configured ones, plus detected agents when `autoDetect` is on. It is on by default only
  * when no servers are configured, so an explicit list keeps working as written. A configured id wins over a
- * detected agent with the same id.
+ * detected agent with the same id; an entry without an id or command, which the manager skips, claims nothing.
  */
 export function resolveServers(
   configured: AcpServerConfig[] | undefined,
   autoDetect: boolean | undefined,
   detect: () => AcpServerConfig[] = detectAgents,
 ): AcpServerConfig[] {
-  const explicit = Array.isArray(configured) ? configured : []
-  if (!(autoDetect ?? explicit.length === 0)) return explicit
+  const listed = Array.isArray(configured) ? configured : []
+  const explicit = listed.filter((server) => server?.id && server.command)
+  if (!(autoDetect ?? listed.length === 0)) return explicit
   const taken = new Set(explicit.map((server) => server.id))
   return [...explicit, ...detect().filter((server) => !taken.has(server.id))]
 }
