@@ -12,15 +12,28 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
-async function setup(args = ["--steering"]) {
+/** Windows keeps the directory busy until the agent that ran in it is gone. */
+async function removeDir(dir: string) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await rm(dir, { recursive: true, force: true })
+    } catch (error) {
+      if (attempt >= 30) throw error
+      await Bun.sleep(100)
+    }
+  }
+}
+
+async function setup(args = ["--steering"], options: Partial<ConstructorParameters<typeof AcpServerManager>[0]> = {}) {
   const dir = await mkdtemp(join(tmpdir(), "acp-steer-"))
   const log = join(dir, "rpc.jsonl")
   const command = [process.execPath, fixture, "--rpc-log", log, ...args]
   const instance = new AcpServerManager({
-    servers: [{ id: "a", command }, { id: "b", command: [...command, "--agent-name", "b"] }],
+    servers: [{ id: "a", command, autoApprove: !options.requestPermission }, { id: "b", command: [...command, "--agent-name", "b"] }],
     defaultCwd: dir,
+    ...options,
   })
-  cleanups.push(() => rm(dir, { recursive: true, force: true }), () => instance.stop())
+  cleanups.push(() => removeDir(dir), () => instance.stop())
   await instance.initialize()
   const methods = async () =>
     (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line).method as string)
@@ -114,4 +127,20 @@ test("aborting the step that joined cancels the agent's turn", async () => {
   stop.abort()
   expect((await second.result).stopReason).toBe("cancelled")
   expect(instance.running("ses")).toBe(false)
+})
+
+test("does not take the step away from a permission prompt the user has not answered", async () => {
+  const asked = Promise.withResolvers<void>()
+  const answer = Promise.withResolvers<boolean>()
+  const { instance } = await setup(["--steering"], {
+    requestPermission: async () => {
+      asked.resolve()
+      return await answer.promise
+    },
+  })
+  const first = step(instance, "permission")
+  await asked.promise
+  instance.steer("ses")
+  answer.resolve(true)
+  expect((await first.result).released).toBeUndefined()
 })

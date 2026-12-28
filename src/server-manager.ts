@@ -217,6 +217,16 @@ export interface AcpSessionStore {
   delete(key: string): Promise<void>
 }
 
+/** Count a question the user has not answered yet, so a steer does not take its step away. */
+async function whileAsking<T>(live: { asking: number }, ask: () => Promise<T>): Promise<T> {
+  live.asking += 1
+  try {
+    return await ask()
+  } finally {
+    live.asking -= 1
+  }
+}
+
 function isCommand(prompt: string, commands: readonly AcpCommand[] | undefined) {
   const name = /^\/(\S+)/.exec(prompt)?.[1]
   return name !== undefined && commands?.some((command) => command.name === name) === true
@@ -1543,14 +1553,7 @@ export class AcpServerManager {
               live.turn.push(this.trackAndRemapUpdate(pooled, update, turnTools))
             },
             signal: live.turn.signal,
-            requestPermission: onPermission && (async (request) => {
-              live.asking += 1
-              try {
-                return await onPermission(request)
-              } finally {
-                live.asking -= 1
-              }
-            }),
+            requestPermission: onPermission && ((request) => whileAsking(live, () => onPermission(request))),
           })
           .then((result) => {
             this.recordUnfinishedTools(pooled, turnTools, result.stopReason)
@@ -1993,6 +1996,7 @@ export class AcpServerManager {
     sessionKey: string,
     sessionIdRef: { id: string },
   ) {
+    const elicit = this.elicitationHandler(state.config.id, sessionKey)
     return {
       onUnsolicitedUpdate: (update: SessionUpdate) => {
         const pooled = this.pools.get(poolKey)
@@ -2001,7 +2005,10 @@ export class AcpServerManager {
         this.handleUnsolicitedUpdate(state, pooled, update)
       },
       requestPermission: this.permissionHandler(state.config.id, sessionKey),
-      requestElicitation: this.elicitationHandler(state.config.id, sessionKey),
+      requestElicitation: elicit && ((request, signal) => {
+        const live = this.pools.get(poolKey)?.live
+        return live ? whileAsking(live, () => elicit(request, signal)) : elicit(request, signal)
+      }) as ElicitationHandler | undefined,
       onPermissionChange: (delta: 1 | -1) => {
         const pooled = this.pools.get(poolKey)
         const active = pooled?.activeUnsolicited

@@ -25,6 +25,8 @@ option of the original works unchanged. The additions are also proposed upstream
 - An agent's form questions open in OpenCode's question form (`elicitation`).
 - Models an agent offers later appear without a service restart ([agent processes](#agent-processes)).
 - An agent [follows the conversation](#switching-models-and-reverting) across model switches and reverts.
+- A message sent while Claude or Codex works [joins the running turn](#messages-sent-while-an-agent-works) instead of
+  cancelling it.
 - A [state RPC](#state-rpc-for-gui-clients), used by the
   [opencode-acp-gui](https://github.com/spequer/opencode-acp-gui) status pill for OpenCode 2.6 Desktop.
 
@@ -395,6 +397,17 @@ are added when a location loads or starts a new ACP session. They, and the varia
 are shared only within the same session directory. With `"commands": false`, only a new ACP session
 adds them. Models that an agent stops offering can stay listed until the service restarts.
 Slash commands are discovered per location.
+
+## Messages sent while an agent works
+
+A message sent while the agent works reaches it at once. Agents that advertise `_session/steering`, such as Claude and
+Codex, take it into the running turn, so a command that is still running is not stopped. OpenCode shows such a command
+as still running, and its result under the message. The turn keeps its original `promptTimeoutMs`, however many
+messages join it.
+
+The turn is cancelled and the message sent as a new prompt when the agent has no such support, when a permission
+prompt or question is waiting for an answer, or when the message is a slash command, picks another model, or follows a
+revert.
 
 ## Switching models and reverting
 
