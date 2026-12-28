@@ -1534,7 +1534,7 @@ export class AcpServerManager {
           .then((result) => {
             this.recordUnfinishedTools(pooled, turnTools, result.stopReason)
             pooled.replay = false
-            if (cursor && result.stopReason !== "cancelled" && result.text.trim()) this.markReplied(poolKey, pooled, cursor)
+            if (cursor && result.stopReason !== "cancelled" && (result.text.trim() || turnTools.size)) this.markReplied(poolKey, pooled, cursor)
             return result
           })
           .catch((error: unknown) => {
