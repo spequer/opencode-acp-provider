@@ -14,6 +14,7 @@ import {
 } from "./server-manager.ts"
 import { sharedAgentPool } from "./agent-pool.ts"
 import { createShim } from "./shim.ts"
+import { syncLimits, toHistory, type HistoryMessage } from "./history.ts"
 import { boundedMessages, historyLimits, recentConversation, textOf } from "./prompt.ts"
 import { createAcpLanguageModel } from "./language-model.ts"
 import { askQuestions, createMcpServer } from "./mcp-server.ts"
@@ -102,6 +103,9 @@ function providerIDFor(id: string) {
 }
 
 /** Storage key for one pooled ACP session; the manager's key is an opaque tuple. */
+/** Conversations held between their `context` hook and their turn. */
+const MAX_HISTORIES = 64
+
 function storedSessionKey(poolKey: string) {
   return `acp-session/${createHash("sha256").update(poolKey).digest("hex")}`
 }
@@ -249,6 +253,7 @@ export default Plugin.define({
     // manager reports command updates from the first `session/new` onward.
     let commandBridge: Awaited<ReturnType<typeof createCommandBridge>> | undefined
     const continuations = new Map<string, string>()
+    const histories = new Map<string, HistoryMessage[]>()
     let disposed = false
     let manager: AcpServerManager
     let serverForProvider = new Map<string, string>()
@@ -300,6 +305,7 @@ export default Plugin.define({
     }
 
     manager = new AcpServerManager({
+      syncLimits: syncLimits(options),
       onSessionState: (server, key) => {
         if (disposed || !stateRpc) return
         // The state as of this change: a short turn can finish before the checks below, and reading it
@@ -586,6 +592,7 @@ export default Plugin.define({
         reportUsage: options.reportUsage === true,
         historyTurns: options.historyTurns,
         historyChars: options.historyChars,
+        history: (key) => histories.get(key),
         maxBodyBytes: options.maxBodyBytes,
         debugEnabled,
         log,
@@ -604,6 +611,7 @@ export default Plugin.define({
       disposed = true
       backgroundHold?.dispose()
       continuations.clear()
+      histories.clear()
       for (const timer of retryTimers) clearTimeout(timer)
       retryTimers.clear()
       for (const registration of registrations) await registration.dispose().catch(() => {})
@@ -721,6 +729,10 @@ export default Plugin.define({
             const token = continuationTokenOf(event.messages, event.sessionID, manager)
             if (token) continuations.set(event.sessionID, token)
             else continuations.delete(event.sessionID)
+            // Kept until the session's next turn, since OpenCode can retry a request without running this hook.
+            histories.delete(event.sessionID)
+            histories.set(event.sessionID, toHistory(event.messages))
+            if (histories.size > MAX_HISTORIES) histories.delete(histories.keys().next().value!)
           }
           if (!nativeToolParts) {
             const includeSystem = options.includeSystem === true

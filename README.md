@@ -24,6 +24,7 @@ option of the original works unchanged. The additions are also proposed upstream
   ([tools](#opencode-tools-inside-acp-agents)).
 - An agent's form questions open in OpenCode's question form (`elicitation`).
 - Models an agent offers later appear without a service restart ([agent processes](#agent-processes)).
+- An agent [follows the conversation](#switching-models-and-reverting) across model switches and reverts.
 - A [state RPC](#state-rpc-for-gui-clients), used by the
   [opencode-acp-gui](https://github.com/spequer/opencode-acp-gui) status pill for OpenCode 2.6 Desktop.
 
@@ -395,6 +396,19 @@ are shared only within the same session directory. With `"commands": false`, onl
 adds them. Models that an agent stops offering can stay listed until the service restarts.
 Slash commands are discovered per location.
 
+## Switching models and reverting
+
+An agent keeps its own copy of the conversation in its ACP session, so a turn normally sends only the new message.
+The plugin records how far each ACP session has followed the OpenCode conversation, also across restarts:
+
+- **Another model answered in between.** When you switch back, the turns the agent was not part of lead the next
+  prompt, marked as another model's. If that prompt is one of the agent's slash commands, they wait for the turn after.
+- **You reverted messages the agent had seen.** ACP cannot remove them from a session, so the next turn opens a new
+  one and replays the remaining conversation as text. What the agent held beyond that text, such as files it read, is
+  not carried over.
+
+Sessions opened by an earlier version are followed from their next turn on.
+
 ## Server options
 
 | Option | Type | Meaning |
@@ -425,8 +439,8 @@ Slash commands are discovered per location.
 | `autoDetect` | Register the ACP agents found on `PATH` as servers (see [Agents](#agents)). Defaults to `true` when `servers` is empty and `false` otherwise; a configured server with the same id wins. |
 | `logLevel` | `debug`, `info` (default), `warn`, or `error`. Debug logs also go to `$OPENCODE_ACP_PROVIDER_LOG` (default `opencode-acp-provider-<uid>.log` in the OS temp directory, truncated at 10 MB). |
 | `includeSystem` | Include OpenCode's system message in the ACP prompt. Defaults to `false`; the agent uses its own instructions. Either way, the `<system-*>` blocks OpenCode puts in user messages (such as `<system-reminder>` and `<system-update>`) are always removed before the prompt reaches the agent. |
-| `historyTurns` | Turns of history replayed into a brand new ACP session. Defaults to `16`. |
-| `historyChars` | Characters of history replayed into a brand new ACP session. Defaults to `8192`. Also caps the recent conversation a `/compact` summary keeps. |
+| `historyTurns` | Messages of history replayed into a brand new ACP session. Defaults to `16`, or `128` when [catching up or replaying after a revert](#switching-models-and-reverting). |
+| `historyChars` | Characters of history replayed into a brand new ACP session. Defaults to `8192`, or `48000` when [catching up or replaying after a revert](#switching-models-and-reverting). Also caps the recent conversation a `/compact` summary keeps. |
 | `maxSessions` | Pooled ACP sessions per location, including opening ones. Defaults to `32`. At capacity the least recently used idle session closes; if none is idle, a new conversation retries after a turn finishes. |
 | `sessionIdleMs` | Idle time before a reused session closes. Defaults to `1800000` (30 minutes); `0` disables the sweep. |
 | `allowPathsOutsideCwd` | Allow the agent's `fs/read_text_file` and `fs/write_text_file` outside the session directory. Defaults to `false`. |
