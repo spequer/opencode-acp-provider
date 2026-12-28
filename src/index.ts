@@ -102,10 +102,10 @@ function providerIDFor(id: string) {
   return `acp-${id.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "") || "server"}`
 }
 
-/** Storage key for one pooled ACP session; the manager's key is an opaque tuple. */
 /** Conversations held between their `context` hook and their turn. */
 const MAX_HISTORIES = 64
 
+/** Storage key for one pooled ACP session; the manager's key is an opaque tuple. */
 function storedSessionKey(poolKey: string) {
   return `acp-session/${createHash("sha256").update(poolKey).digest("hex")}`
 }
