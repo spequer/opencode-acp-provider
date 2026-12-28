@@ -156,6 +156,8 @@ const user = (id: string, text: string, files: string[] = []): HistoryMessage =>
   message: { role: "user", content: [{ type: "text", text }, ...files.map((filename) => ({ type: "file", filename, mediaType: "image/png" }))] },
 })
 
+const image = (name: string) => ({ mediaType: "image/png", data: Buffer.from(name).toString("base64"), name })
+
 async function released(instance: AcpServerManager, prompt: string, extra: Parameters<typeof step>[2] = {}) {
   const first = step(instance, prompt, extra)
   await first.working
@@ -183,7 +185,6 @@ test("sends only the new message and its files when the step before it had no ou
   while (!(await prompts()).length) await Bun.sleep(5)
   instance.steer("ses")
   await first.result
-  const image = (name: string) => ({ mediaType: "image/png", data: Buffer.from(name).toString("base64"), name })
   const second = step(instance, "steer-me silently\n\nand this", {
     history: [user("m1", "steer-me silently", ["old.png"]), user("m2", "and this", ["new.png"])],
     attachments: [image("old.png"), image("new.png")],
@@ -263,4 +264,43 @@ test("a message sent while another is handed over gets a step of its own", async
   expect(await second.result).toMatchObject({ released: true })
   expect((await step(instance, "finish").result).text).toEndWith("steered:finish")
   expect(await methods()).toEqual(["session/prompt", "_session/steering", "_session/steering"])
+})
+
+/** A conversation whose last message, with a file, the agent never confirmed. */
+async function unconfirmed() {
+  const agent = await setup(["--steering"], { steerAnswerMs: 100 })
+  const history = [user("m1", "steer-me")]
+  await released(agent.instance, "steer-me", { history })
+  history.push({ id: "a1", message: { role: "assistant", content: [{ type: "text", text: "[called build]" }] } }, user("m2", "no answer", ["b.png"]))
+  await step(agent.instance, "no answer", { history, attachments: [image("b.png")] }).result.catch(() => {})
+  const last = async () => (await agent.prompts()).at(-1) as Array<{ type: string; text?: string }>
+  return { ...agent, history, last }
+}
+
+test("continuing without a new message asks about the unconfirmed one instead of repeating it", async () => {
+  const { instance, history, last } = await unconfirmed()
+  await step(instance, "no answer", { history, attachments: [image("b.png")] }).result
+  const [text] = await last()
+  expect(text!.text).toStartWith("<unconfirmed-message>")
+  expect(text!.text!.match(/no answer/g)).toHaveLength(1)
+  expect(text!.text!.match(/Attached file/g)).toHaveLength(1)
+})
+
+test("a command leaves the unconfirmed message for the next prompt, which carries its file", async () => {
+  const { instance, history, last } = await unconfirmed()
+  history.push(user("m3", "/compact"))
+  await step(instance, "no answer\n\n/compact", { history, attachments: [image("b.png")] }).result
+  expect((await last())[0]!.text).toBe("/compact")
+
+  history.push(user("m4", "next", ["c.png"]))
+  await step(instance, "all of it", { history, attachments: [image("b.png"), image("c.png")] }).result
+  const text = (await last())[0]!.text!
+  expect(text).toContain("<unconfirmed-message>")
+  expect(text).toContain("</unconfirmed-message>\n\nnext")
+  expect(text).not.toContain("/compact")
+  expect(text.match(/Attached file/g)).toHaveLength(2)
+
+  history.push({ id: "a4", message: { role: "assistant", content: "ok" } }, user("m5", "after"))
+  await step(instance, "after", { history }).result
+  expect((await last())[0]!.text).toBe("after")
 })

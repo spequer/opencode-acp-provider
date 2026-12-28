@@ -1485,7 +1485,7 @@ export class AcpServerManager {
           pooled.activeUnsolicited.finish("end_turn")
         }
         const joined = await this.joinLiveTurn(state, pooled, poolKey, input, { model, effort }, catalog, finishStarting)
-        if (joined && "result" in joined) return joined.result
+        if (joined && joined !== "ended") return joined.result
         const k = modeKey(pooled.server, pooled.key)
         let selecting = false
         let position: Awaited<ReturnType<AcpServerManager["followHistory"]>> | undefined
@@ -1534,24 +1534,29 @@ export class AcpServerManager {
         await this.waitControlIdle(k, input.signal)
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
-        const unseen = joined ?? (pooled.cursor?.uncertain ? this.unseenPrompt(pooled, input) : undefined)
+        const unseen = joined || pooled.cursor?.uncertain ? this.unseenPrompt(pooled, input) : undefined
         let prompt =
           typeof input.prompt === "string"
             ? input.prompt
             : pooled.history === "retained" ? unseen?.prompt ?? input.prompt.reused : input.prompt.fresh
         const fresh = pooled.history === "fresh"
-        const attachments = (!fresh && unseen?.attachments) || input.attachments || []
+        let attachments = (!fresh && unseen?.attachments) || input.attachments || []
         let missed = false
+        // A new session is told the whole conversation.
+        let settled = fresh
         if (typeof input.prompt !== "string" && input.history) {
           if (fresh) {
             if (pooled.replay) prompt = rebuildPrompt(input.history, input.prompt.reused, this.syncLimits)
-          } else if (position?.missed.length) {
+          } else if (isCommand(prompt, state.commands)) {
             // An agent only recognizes a command at the start of the prompt, so what it missed waits a turn.
-            missed = isCommand(prompt, state.commands)
-            if (!missed) prompt = catchUpPrompt(position.missed, prompt, this.syncLimits)
-          }
-          if (!fresh && pooled.cursor?.uncertain && !isCommand(prompt, state.commands)) {
-            prompt = uncertainPrompt(input.history, pooled.cursor, prompt, this.syncLimits)
+            missed = Boolean(position?.missed.length)
+          } else {
+            if (pooled.cursor?.uncertain) {
+              prompt = uncertainPrompt(input.history, pooled.cursor, prompt, this.syncLimits)
+              attachments = this.unseenPrompt(pooled, input, true).attachments
+              settled = true
+            }
+            if (position?.missed.length) prompt = catchUpPrompt(position.missed, prompt, this.syncLimits)
           }
         }
         const instructions = catalog?.instructions
@@ -1565,7 +1570,7 @@ export class AcpServerManager {
         this.observeState(pooled)
         pooled.history = "retained"
         const previousCursor = pooled.cursor
-        const cursor = input.history && advanceCursor(input.history, previousCursor, missed)
+        const cursor = input.history && advanceCursor(input.history, previousCursor, missed, settled)
         if (cursor) this.setCursor(poolKey, pooled, cursor)
         const turnTools = new Map<string, TurnToolRecord>()
         const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
@@ -1666,7 +1671,7 @@ export class AcpServerManager {
 
   /**
    * Bring this step's message into the turn a steer released. Otherwise that turn is over and its unread output
-   * relayed, and the message needs a prompt of its own: the returned one, when the request repeats what the agent has.
+   * relayed, and the message needs a prompt of its own.
    */
   private async joinLiveTurn(
     state: AcpServerState,
@@ -1683,7 +1688,7 @@ export class AcpServerManager {
     selection: AcpSelection,
     catalog: McpCatalog | undefined,
     onJoined: () => void,
-  ): Promise<{ result: AcpRunResult } | { prompt?: string; attachments?: AcpAttachment[] } | undefined> {
+  ): Promise<{ result: AcpRunResult } | "ended" | undefined> {
     const live = pooled.live
     if (!live?.turn.released) return undefined
     live.turn.claim()
@@ -1732,8 +1737,7 @@ export class AcpServerManager {
     if (unread.some((update) => update.sessionUpdate === "agent_message_chunk")) {
       input.onUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\n" } })
     }
-    // Read again: a turn that failed takes its message back.
-    return this.unseenPrompt(pooled, input)
+    return "ended"
   }
 
   /** The message and files of this step the agent has not been given. */
@@ -1744,10 +1748,11 @@ export class AcpServerManager {
       attachments?: AcpAttachment[]
       history?: readonly HistoryMessage[]
     },
+    doubted = false,
   ): { prompt: string; attachments: AcpAttachment[] } {
     const attachments = input.attachments ?? []
     if (typeof input.prompt === "string") return { prompt: input.prompt, attachments }
-    const unseen = input.history && pooled.cursor && unseenTurn(input.history, pooled.cursor)
+    const unseen = input.history && pooled.cursor && unseenTurn(input.history, pooled.cursor, doubted)
     if (!unseen) return { prompt: input.prompt.reused, attachments }
     const { system } = input.prompt
     return {

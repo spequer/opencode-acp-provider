@@ -16,7 +16,7 @@ export interface HistoryCursor {
   since?: string[]
   /** The session answered the last message it handled. */
   replied?: boolean
-  /** The user messages up to `id` that may not have reached the session: the agent never answered for them. */
+  /** User messages that may not have reached the session, and that it has not been asked about since. */
   uncertain?: string[]
 }
 
@@ -78,12 +78,13 @@ function isCheckpoint({ message }: HistoryMessage) {
 
 /**
  * The cursor after a session is given the conversation's last user message. When it was not told what it `missed`,
- * the cursor stays where it was and only notes the message.
+ * the cursor stays where it was and only notes the message. Uncertain messages stay so until a prompt `settled` them.
  */
 export function advanceCursor(
   history: readonly HistoryMessage[],
   previous: HistoryCursor | undefined,
   missed: boolean,
+  settled = false,
 ): HistoryCursor | undefined {
   const id = history[lastIndex(history, ({ id, message }) => id !== undefined && message.role === "user")]?.id
   if (id === undefined) return previous
@@ -92,6 +93,7 @@ export function advanceCursor(
     id: missed && previous ? previous.id : id,
     ...(checkpoint ? { checkpoint } : {}),
     ...(missed && previous ? { since: [...(previous.since ?? []).filter((since) => since !== id), id] } : {}),
+    ...(previous?.uncertain && !settled ? { uncertain: previous.uncertain } : {}),
   }
 }
 
@@ -108,9 +110,9 @@ function turnStart(history: readonly HistoryMessage[]) {
 /**
  * The part of the current turn a session was not given yet. A step that ended without output leaves no reply
  * between its message and the next, so the request repeats what the session already has. Undefined when all of the
- * turn is new, or nothing is.
+ * turn is new, or nothing is. `files` also counts those of the turn's uncertain messages when `doubted`.
  */
-export function unseenTurn(history: readonly HistoryMessage[], cursor: HistoryCursor) {
+export function unseenTurn(history: readonly HistoryMessage[], cursor: HistoryCursor, doubted = false) {
   const start = turnStart(history)
   const seen = history.findIndex(({ id }) => id === newestSeen(cursor))
   if (seen < start || seen === history.length - 1) return undefined
@@ -119,7 +121,8 @@ export function unseenTurn(history: readonly HistoryMessage[], cursor: HistoryCu
       .filter((part) => part.type === "file" && !String(part.mediaType ?? "").startsWith("text/")).length
   const unseen = history.slice(seen + 1)
   const text = unseen.map(({ message }) => textOf(message)).filter((part) => part.trim()).join("\n\n")
-  return text ? { text, files: files(unseen), turnFiles: files(history.slice(start)) } : undefined
+  const uncertain = doubted ? history.findIndex(({ id }, i) => i >= start && isUncertain(cursor, id)) : -1
+  return text ? { text, files: files(uncertain >= 0 ? history.slice(uncertain) : unseen), turnFiles: files(history.slice(start)) } : undefined
 }
 
 /**
@@ -174,29 +177,31 @@ export function uncertainCursor(history: readonly HistoryMessage[], previous: Hi
   if (!cursor) return undefined
   const seen = previous ? history.findIndex(({ id }) => id === newestSeen(previous)) : -1
   const offered = history.slice(Math.max(seen + 1, turnStart(history)))
-  return { ...cursor, uncertain: offered.flatMap(({ id }) => (id === undefined ? [] : [id])) }
+  return { ...cursor, uncertain: [...(cursor.uncertain ?? []), ...offered.flatMap(({ id }) => (id === undefined ? [] : [id]))] }
+}
+
+function isUncertain(cursor: HistoryCursor, id: string | undefined) {
+  return id !== undefined && cursor.uncertain?.includes(id) === true
 }
 
 /** The turn's prompt, led by the messages before it that the session may or may not have. */
 export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string, limits: SyncLimits) {
-  // When the conversation still ends there, the prompt is those messages: only the user can have asked for that.
-  if (!cursor.uncertain || history.at(-1)?.id === cursor.id) return prompt
   const text = history
-    .filter(({ id }) => id !== undefined && cursor.uncertain!.includes(id))
+    .filter(({ id }) => isUncertain(cursor, id))
     .map(({ message }) => textOf(message))
     .filter((part) => part.trim())
     .join("\n\n")
     .slice(0, limits.chars)
   if (!text) return prompt
-  return [
+  const note = [
     "<unconfirmed-message>",
     "The user sent this earlier, but it is not known whether it reached you. If you have already seen it, do not act on it again.",
     "",
     text,
     "</unconfirmed-message>",
-    "",
-    prompt,
   ].join("\n")
+  // OpenCode can continue a session without a new message; the prompt then only repeats the one in doubt.
+  return isUncertain(cursor, history.at(-1)?.id) ? note : `${note}\n\n${prompt}`
 }
 
 /** The turn's prompt, led by the messages the session was not part of. */
