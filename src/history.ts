@@ -14,16 +14,16 @@ export interface HistoryCursor {
   checkpoint?: string
   /** User messages the session handled after `id` while it still had to be told what other models said. */
   since?: string[]
-  /** The session's reply to the last message it handled. */
-  reply?: string
+  /** The session answered the last message it handled. */
+  replied?: boolean
 }
 
 /** What only the host knows about stored messages; request history leaves some out. */
 export interface ConversationStore {
   /** Whether a message is still stored, or undefined when that cannot be told. */
   exists(sessionID: string, messageID: string): Promise<boolean | undefined>
-  /** The conversation's newest assistant message. */
-  newestReply(sessionID: string): Promise<string | undefined>
+  /** Whether a reply to a user message is still stored, or undefined when that cannot be told. */
+  replied(sessionID: string, messageID: string): Promise<boolean | undefined>
 }
 
 /** Replay budget when an agent has to be told what it missed; wider than for a new session, which is a clean start. */
@@ -93,9 +93,9 @@ export function advanceCursor(
   }
 }
 
-/** The newest messages a session holds. A revert drops a conversation's newest messages, so it takes these first. */
+/** The newest user message a session holds. A revert drops the newest messages, so it takes this one first. */
 export function newestSeen(cursor: HistoryCursor) {
-  return { user: cursor.since?.at(-1) ?? cursor.id, reply: cursor.reply }
+  return cursor.since?.at(-1) ?? cursor.id
 }
 
 /** Where the current turn starts: every user message after the last reply belongs to it. */
@@ -104,28 +104,32 @@ function turnStart(history: readonly HistoryMessage[]) {
 }
 
 /**
- * Compare a request's history with what an ACP session has seen: which of its messages are `absent`, and what it
- * `missed`. Absent does not mean reverted. A compaction replaces older messages with a checkpoint, and OpenCode leaves
- * out messages the model cannot be sent, so only the host can tell; `likelyReverted` is the answer when it cannot.
+ * Compare a request's history with what an ACP session has seen, and collect what it `missed`. A message that is
+ * absent here need not be reverted: a compaction replaces older messages with a checkpoint, and OpenCode leaves out
+ * messages the model cannot be sent. Only the host can tell; `likelyReverted` is the answer when it cannot.
  */
 export function compareHistory(history: readonly HistoryMessage[], cursor: HistoryCursor) {
-  const { user, reply } = newestSeen(cursor)
-  const present = new Set(history.map(({ id }) => id))
+  const newest = history.findIndex(({ id }) => id === newestSeen(cursor))
   const checkpoint = lastIndex(history, isCheckpoint)
   const compacted = checkpoint >= 0 && history[checkpoint]!.id !== cursor.checkpoint
-  const absent = [user, reply].filter((id): id is string => id !== undefined && !present.has(id))
 
   const position = history.findIndex(({ id }) => id === cursor.id)
-  const end = turnStart(history)
+  // Without its position, repeating what the session knows beats leaving out what it missed.
+  const start = position >= 0 ? position + 1 : compacted ? checkpoint : 0
   const missed: HistoryMessage[] = []
   // Replies belong to the user message before them, and the first ones after the cursor are the session's own.
   let own = position >= 0
-  for (let i = position >= 0 ? position + 1 : compacted ? checkpoint : end; i < end; i++) {
-    const entry = history[i]!
+  for (const entry of history.slice(start, turnStart(history))) {
     if (entry.message.role === "user") own = entry.id !== undefined && cursor.since?.includes(entry.id) === true
     if (!own) missed.push(entry)
   }
-  return { absent, missed, likelyReverted: absent.includes(user) && !compacted }
+  return {
+    missed,
+    compacted,
+    absent: newest < 0,
+    replyAbsent: cursor.replied === true && history[newest + 1]?.message.role !== "assistant",
+    likelyReverted: newest < 0 && !compacted,
+  }
 }
 
 function render(history: readonly HistoryMessage[], limits: SyncLimits) {

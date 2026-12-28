@@ -409,7 +409,8 @@ The plugin records how far each ACP session has followed the OpenCode conversati
 
 Before opening a new session the plugin asks the OpenCode service whether the message is still stored, since a request
 also leaves out compacted messages. When OpenCode does not run as its background service, it goes by the request alone
-and misses a revert followed by a compaction, or of only the agent's reply.
+and misses a revert followed by a compaction, or of only the agent's reply. Reverting only a reply you had
+interrupted is not noticed either way.
 
 Sessions opened by an earlier version are followed from their next turn on.
 
