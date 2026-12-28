@@ -323,6 +323,14 @@ function handle(message) {
       const turn = runningTurns.get(sessionId)
       if (!turn) return send({ jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } })
       const text = prompt.map((block) => block.text ?? block.type).join("\n")
+      if (text.includes("no answer")) {
+        if (text.includes("and end")) {
+          runningTurns.delete(sessionId)
+          send({ jsonrpc: "2.0", id: turn.id, result: { stopReason: "end_turn" } })
+        }
+        return
+      }
+      if (text.includes("refuse")) return send({ jsonrpc: "2.0", id: message.id, result: { outcome: "failed" } })
       send({ jsonrpc: "2.0", id: message.id, result: { outcome: "injected" } })
       update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed", rawOutput: { stdout: "built" } })
       update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `steered:${text}` } })
@@ -721,7 +729,17 @@ function handle(message) {
         // Hold the turn open until the client cancels it.
         runningTurns.set(sessionId, { id: message.id, text })
         if (process.argv.includes("--steering")) {
+          if (text.includes("silently")) return
           update(sessionId, { sessionUpdate: "tool_call", toolCallId: "long", title: "build", kind: "execute", status: "in_progress", rawInput: { command: "build" } })
+          const ends = /ends in (\d+)/.exec(text)
+          if (ends) {
+            setTimeout(() => {
+              runningTurns.delete(sessionId)
+              update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed", rawOutput: { stdout: "built" } })
+              update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "all done" } })
+              send({ jsonrpc: "2.0", id: message.id, result: { stopReason: "end_turn" } })
+            }, Number(ends[1]))
+          }
         }
         update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "working" } })
         return

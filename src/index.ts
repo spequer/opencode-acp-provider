@@ -820,7 +820,7 @@ export default Plugin.define({
         }),
       )
 
-      // An ACP turn is one OpenCode step. Interrupt it on a steer and let the
+      // An ACP turn is one OpenCode step. End the step on a steer and let the
       // host deliver the complete message at the next step boundary.
       const steer = createSteering({
         manager,
@@ -847,6 +847,7 @@ export default Plugin.define({
                   signal,
                 }) as AsyncIterable<{ type: string; data?: { sessionID?: unknown } }>
             : undefined,
+        onInterrupted: (sessionID) => manager.abandon(sessionID),
         maxHoldMs: effectiveTurnCap(options.promptTimeoutMs, undefined),
       })
       const hold = backgroundHold

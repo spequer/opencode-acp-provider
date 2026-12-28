@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import type { SessionUpdate } from "../src/acp-client.ts"
+import type { HistoryMessage } from "../src/history.ts"
 import { AcpServerManager } from "../src/server-manager.ts"
 
 const fixture = fileURLToPath(new URL("./fixtures/fake-agent.mjs", import.meta.url))
@@ -35,10 +36,12 @@ async function setup(args = ["--steering"], options: Partial<ConstructorParamete
   })
   cleanups.push(() => removeDir(dir), () => instance.stop())
   await instance.initialize()
-  const methods = async () =>
-    (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line).method as string)
-      .filter((method) => method === "session/prompt" || method === "_session/steering")
-  return { instance, methods }
+  const calls = async () =>
+    (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { method?: string; params?: { prompt?: unknown } })
+      .filter(({ method }) => method === "session/prompt" || method === "_session/steering")
+  const methods = async () => (await calls()).map(({ method }) => method)
+  const prompts = async () => (await calls()).map(({ params }) => params?.prompt)
+  return { instance, methods, prompts }
 }
 
 function step(instance: AcpServerManager, prompt: string, extra: Partial<Parameters<AcpServerManager["run"]>[0]> = {}) {
@@ -112,6 +115,7 @@ test("ends the released turn when the message goes to another model or another a
   await third.result
   expect((await step(instance, "for b", { server: "b" }).result).text).toBe("got:for b")
   while (instance.running("ses")) await Bun.sleep(5)
+  expect(instance.pendingBackgroundWork("ses")).toEqual([])
   expect(await methods()).not.toContain("_session/steering")
 })
 
@@ -143,4 +147,99 @@ test("does not take the step away from a permission prompt the user has not answ
   instance.steer("ses")
   answer.resolve(true)
   expect((await first.result).released).toBeUndefined()
+})
+
+const spoken = (updates: SessionUpdate[]) =>
+  updates.map((update) => (update.sessionUpdate === "agent_message_chunk" ? update.content?.text ?? "" : "")).join("")
+const user = (id: string, text: string, files: string[] = []): HistoryMessage => ({
+  id,
+  message: { role: "user", content: [{ type: "text", text }, ...files.map((filename) => ({ type: "file", filename, mediaType: "image/png" }))] },
+})
+
+async function released(instance: AcpServerManager, prompt: string, extra: Parameters<typeof step>[2] = {}) {
+  const first = step(instance, prompt, extra)
+  await first.working
+  instance.steer("ses")
+  expect(await first.result).toMatchObject({ released: true })
+}
+
+test("relays what a turn said and did when it ended between steps", async () => {
+  const { instance, methods } = await setup()
+  await released(instance, "steer-me ends in 30")
+  while (instance.running("ses")) await Bun.sleep(5)
+  const second = step(instance, "next")
+  expect((await second.result).text).toBe("got:next")
+  expect(spoken(second.updates)).toBe("all done\n\ngot:next")
+  expect(second.updates.find((update) => update.toolCallId === "long:result")).toMatchObject({ status: "completed" })
+  expect(await methods()).toEqual(["session/prompt", "session/prompt"])
+  const third = step(instance, "again")
+  await third.result
+  expect(spoken(third.updates)).toBe("got:again")
+})
+
+test("sends only the new message and its files when the step before it had no output", async () => {
+  const { instance, prompts } = await setup()
+  const first = step(instance, "steer-me silently", { history: [user("m1", "steer-me silently", ["old.png"])] })
+  while (!(await prompts()).length) await Bun.sleep(5)
+  instance.steer("ses")
+  await first.result
+  const image = (name: string) => ({ mediaType: "image/png", data: Buffer.from(name).toString("base64"), name })
+  const second = step(instance, "steer-me silently\n\nand this", {
+    history: [user("m1", "steer-me silently", ["old.png"]), user("m2", "and this", ["new.png"])],
+    attachments: [image("old.png"), image("new.png")],
+  })
+  expect((await second.result).text).toStartWith("steered:and this")
+  const sent = JSON.stringify((await prompts()).at(-1))
+  expect(sent).not.toContain("silently")
+  expect(sent.match(/Attached file|"type":"image"/g)).toHaveLength(1)
+})
+
+test("a stop between steps ends the turn, and its output stays out of the next one", async () => {
+  const { instance } = await setup()
+  await released(instance, "steer-me")
+  expect(instance.pendingBackgroundWork("ses")).toEqual(["long"])
+  instance.abandon("ses")
+  while (instance.running("ses")) await Bun.sleep(5)
+  expect(instance.pendingBackgroundWork("ses")).toEqual([])
+  const next = step(instance, "next")
+  await next.result
+  expect(spoken(next.updates)).toBe("got:next")
+})
+
+test("stopping a step whose message the agent has not confirmed ends the turn", async () => {
+  const { instance, methods } = await setup()
+  await released(instance, "steer-me")
+  const stop = new AbortController()
+  const second = step(instance, "no answer", { signal: stop.signal })
+  while (!(await methods()).includes("_session/steering")) await Bun.sleep(5)
+  stop.abort()
+  expect((await second.result).stopReason).toBe("cancelled")
+  expect(instance.running("ses")).toBe(false)
+  expect(await methods()).toEqual(["session/prompt", "_session/steering"])
+})
+
+test("does not send a message again when the agent never said whether it took it", async () => {
+  const { instance, methods } = await setup()
+  await released(instance, "steer-me")
+  const error = await step(instance, "no answer and end").result.catch((error: unknown) => error)
+  expect(String(error)).toContain("did not confirm")
+  expect(await methods()).toEqual(["session/prompt", "_session/steering"])
+  expect((await step(instance, "next").result).text).toBe("got:next")
+})
+
+test("sends the message as a prompt when the agent refuses it", async () => {
+  const { instance, methods } = await setup()
+  await released(instance, "steer-me")
+  expect((await step(instance, "refuse").result).text).toBe("got:refuse")
+  expect(await methods()).toEqual(["session/prompt", "_session/steering", "session/prompt"])
+})
+
+test("a message sent while another is handed over gets a step of its own", async () => {
+  const { instance, methods } = await setup()
+  await released(instance, "steer-me")
+  const second = step(instance, "keep going")
+  instance.steer("ses")
+  expect(await second.result).toMatchObject({ released: true })
+  expect((await step(instance, "finish").result).text).toEndWith("steered:finish")
+  expect(await methods()).toEqual(["session/prompt", "_session/steering", "_session/steering"])
 })

@@ -1228,19 +1228,25 @@ export class AcpClient {
   }
 
   /**
-   * Hand a message to the turn the agent is running. False when the agent did not take it, so the caller still
-   * has to send it as a prompt.
+   * Hand a message to the turn the agent is running. False when the agent said it did not take it, so the caller
+   * still has to send it as a prompt; any other failure leaves open whether it did. Has no timeout of its own.
    */
   async steer(sessionId: string, prompt: string | ContentBlock[], owner?: object): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (!session || !this.matchesOwner(session, owner)) return false
-    const result = await this.request("_session/steering", {
-      sessionId,
-      prompt: typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt,
-      // Without this the agent starts a turn of its own, which no request reports the end of.
-      _meta: { steering: { idleBehavior: "promptRequired" } },
-    })
-    return result?.outcome === "injected"
+    const result = await this.request(
+      "_session/steering",
+      {
+        sessionId,
+        prompt: typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt,
+        // Without this the agent starts a turn of its own, which no request reports the end of.
+        _meta: { steering: { idleBehavior: "promptRequired" } },
+      },
+      { timeout: 0 },
+    )
+    if (result?.outcome === "injected") return true
+    if (result?.outcome === "promptRequired" || result?.outcome === "failed") return false
+    throw new AcpError(`ACP agent answered a steered message with "${String(result?.outcome)}"`)
   }
 
   /** Ask the agent to end the running turn; `session/prompt` then resolves with `cancelled`. */

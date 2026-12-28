@@ -10,6 +10,7 @@ import {
   type AcpElicitationResponse,
   type AcpMcpServer,
   type AcpSessionModes,
+  type ContentBlock,
   type ElicitationHandler,
   type SessionUpdate,
   type PermissionHandler,
@@ -33,7 +34,7 @@ import {
   type BackgroundToolRecord,
   type UnsolicitedTimingOptions,
 } from "./unsolicited.ts"
-import { agentName, errorMessage } from "./util.ts"
+import { agentName, errorMessage, sleep } from "./util.ts"
 import {
   catchUpPrompt,
   advanceCursor,
@@ -41,6 +42,7 @@ import {
   newestSeen,
   rebuildPrompt,
   syncLimits,
+  unseenTurn,
   type ConversationStore,
   type HistoryCursor,
   type HistoryMessage,
@@ -218,6 +220,9 @@ export interface AcpSessionStore {
 }
 
 /** Count a question the user has not answered yet, so a steer does not take its step away. */
+/** How long an agent may take to answer a steer once the turn it was for is over. */
+const STEER_ANSWER_GRACE_MS = 2_000
+
 async function whileAsking<T>(live: { asking: number }, ask: () => Promise<T>): Promise<T> {
   live.asking += 1
   try {
@@ -290,9 +295,15 @@ interface PooledSession {
    * whether one still runs.
    */
   backgroundProcesses: Map<string, number>
+  /** The prompt the agent is working on, or what it left unread, which a steer hands from one OpenCode step to the next. */
+  live?: {
+    turn: LiveTurn
+    tools: Map<string, TurnToolRecord>
+    asking: number
+    /** Tools that were running when a step was released, tracked as background tools from then on. */
+    handedOver: Set<string>
+  }
   /** Autonomous post-turn continuation currently streaming for this session, if any. */
-  /** The prompt the agent is working on, which a steer can hand from one OpenCode step to the next. */
-  live?: { turn: LiveTurn; tools: Map<string, TurnToolRecord>; asking: number }
   activeUnsolicited?: UnsolicitedTurn
   activeUnsolicitedTools?: Map<string, TurnToolRecord>
   /** Buffered/live unsolicited turns keyed by their continuation token. */
@@ -1241,7 +1252,7 @@ export class AcpServerManager {
       const poolKey = this.poolKey(input.server, input.key, cwd)
       // The steered message went to another agent, so nothing will read on from this one.
       for (const other of this.pooledFor(undefined, input.key)) {
-        if (other !== this.pools.get(poolKey) && other.live?.turn.released) other.live.turn.cancel()
+        if (other !== this.pools.get(poolKey)) this.discardReleased(other)
       }
       if (input.continuation) {
         const existing = this.pools.get(poolKey)
@@ -1458,12 +1469,15 @@ export class AcpServerManager {
       pooled.pending += 1
       const run = pooled.queue.then(async () => {
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
-        if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
+        if (input.signal?.aborted) {
+          this.discardReleased(pooled)
+          return { stopReason: "cancelled", text: "" }
+        }
         if (pooled.activeUnsolicited && !pooled.activeUnsolicited.attached) {
           pooled.activeUnsolicited.finish("end_turn")
         }
         const joined = await this.joinLiveTurn(state, pooled, poolKey, input, { model, effort }, catalog, finishStarting)
-        if (joined) return joined
+        if (joined && "result" in joined) return joined.result
         const k = modeKey(pooled.server, pooled.key)
         let selecting = false
         let position: Awaited<ReturnType<AcpServerManager["followHistory"]>> | undefined
@@ -1515,8 +1529,9 @@ export class AcpServerManager {
         let prompt =
           typeof input.prompt === "string"
             ? input.prompt
-            : pooled.history === "retained" ? input.prompt.reused : input.prompt.fresh
+            : pooled.history === "retained" ? joined?.prompt ?? input.prompt.reused : input.prompt.fresh
         const fresh = pooled.history === "fresh"
+        const attachments = (!fresh && joined?.attachments) || input.attachments || []
         let missed = false
         if (typeof input.prompt !== "string" && input.history) {
           if (fresh) {
@@ -1530,7 +1545,7 @@ export class AcpServerManager {
         const instructions = catalog?.instructions
         const system = typeof input.prompt === "string" ? undefined : input.prompt.system
         if (instructions && !system?.includes(instructions)) prompt = `${instructions}\n\n---\n\n${prompt}`
-        const content = await promptBlocks(prompt, input.attachments ?? [], promptCapabilities(pooled.client))
+        const content = await promptBlocks(prompt, attachments, promptCapabilities(pooled.client))
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
         pooled.active += 1
@@ -1541,7 +1556,7 @@ export class AcpServerManager {
         const cursor = input.history && advanceCursor(input.history, previousCursor, missed)
         if (cursor) this.setCursor(poolKey, pooled, cursor)
         const turnTools = new Map<string, TurnToolRecord>()
-        const live = { turn: new LiveTurn(), tools: turnTools, asking: 0 }
+        const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
         pooled.live = live
         // Held for the agent's turn, which can outlast this step.
         pooled.pending += 1
@@ -1557,10 +1572,12 @@ export class AcpServerManager {
           })
           .then((result) => {
             this.recordUnfinishedTools(pooled, turnTools, result.stopReason)
+            if (result.stopReason === "cancelled") this.forgetHandedOver(pooled, live)
             pooled.replay = false
             return result
           })
           .catch((error: unknown) => {
+            this.forgetHandedOver(pooled, live)
             // The agent may not have kept a prompt it failed on, so the next turn tells it again.
             const cancelled = isAcpError(error) && error.code === ACP_REQUEST_CANCELLED
             if (cursor && !cancelled && pooled.cursor === cursor && (fresh || previousCursor)) {
@@ -1572,7 +1589,6 @@ export class AcpServerManager {
           .finally(() => {
             pooled.active = Math.max(0, pooled.active - 1)
             pooled.pending = Math.max(0, pooled.pending - 1)
-            if (pooled.live === live) pooled.live = undefined
             this.observeState(pooled)
           })
         live.turn.start(turn)
@@ -1610,57 +1626,146 @@ export class AcpServerManager {
     cursor: HistoryCursor | undefined,
     input: { onUpdate?: (update: SessionUpdate) => void; signal?: AbortSignal },
   ): Promise<AcpRunResult> {
-    const { result, released, produced } = await live.turn.read(input.onUpdate, input.signal)
-    if (cursor && produced && result.stopReason !== "cancelled") this.markReplied(poolKey, pooled, cursor)
-    return released ? { ...result, released } : result
+    let released = false
+    try {
+      const step = await live.turn.read(input.onUpdate, input.signal)
+      released = step.released
+      if (cursor && step.produced && step.result.stopReason !== "cancelled") this.markReplied(poolKey, pooled, cursor)
+      return released ? { ...step.result, released } : step.result
+    } finally {
+      if (!released && pooled.live === live) pooled.live = undefined
+    }
+  }
+
+  /** End a released turn no step will read on, and drop what it said since. */
+  private discardReleased(pooled: PooledSession) {
+    const live = pooled.live
+    if (!live?.turn.released) return
+    live.turn.discard()
+    void live.turn.over().then(() => {
+      if (live.turn.released && pooled.live === live) pooled.live = undefined
+    })
+  }
+
+  /** A cancelled turn takes the tools it was still running with it. */
+  private forgetHandedOver(pooled: PooledSession, live: NonNullable<PooledSession["live"]>) {
+    for (const id of live.handedOver) pooled.backgroundTools.delete(id)
   }
 
   /**
-   * Bring this step's message into the turn a steer left running. Undefined when it needs a prompt of its own,
-   * with that turn over.
+   * Bring this step's message into the turn a steer released. Otherwise that turn is over and its unread output
+   * relayed, and the message needs a prompt of its own: the returned one, when the request repeats what the agent has.
    */
   private async joinLiveTurn(
     state: AcpServerState,
     pooled: PooledSession,
     poolKey: string,
     input: {
-      prompt: string | { reused: string }
+      prompt: string | { reused: string; system?: string }
       attachments?: AcpAttachment[]
       history?: readonly HistoryMessage[]
+      key?: string
       onUpdate?: (update: SessionUpdate) => void
       signal?: AbortSignal
     },
     selection: AcpSelection,
     catalog: McpCatalog | undefined,
     onJoined: () => void,
-  ): Promise<AcpRunResult | undefined> {
+  ): Promise<{ result: AcpRunResult } | { prompt?: string; attachments?: AcpAttachment[] } | undefined> {
     const live = pooled.live
     if (!live?.turn.released) return undefined
+    live.turn.claim()
+    // No step is reading the turn yet, so stopping this one has to reach it from here.
+    const abort = () => live.turn.cancel()
+    input.signal?.addEventListener("abort", abort, { once: true })
+    let reverted = false
+    let failure: { error: unknown } | undefined
     try {
-      const prompt = typeof input.prompt === "string" ? input.prompt : input.prompt.reused
+      const position = input.history && pooled.cursor && (await this.followHistory(pooled, pooled.cursor, input.history))
+      reverted = position?.reverted === true
       const sameSession =
         pooled.mcpScope === catalog?.scope &&
         pooled.selection?.model === selection.model &&
         pooled.selection?.effort === selection.effort
-      const position = input.history && pooled.cursor && (await this.followHistory(pooled, pooled.cursor, input.history))
+      const { prompt, attachments } = this.unseenPrompt(pooled, input)
       // Whatever only a prompt can do ends the turn: a command, another model, or telling the agent what it missed.
-      if (sameSession && !position?.reverted && !position?.missed.length && !isCommand(prompt, state.commands)) {
-        const content = await promptBlocks(prompt, input.attachments ?? [], promptCapabilities(pooled.client))
-        if (live.turn.released && !input.signal?.aborted && (await pooled.client.steer(pooled.sessionId, content, this))) {
+      if (sameSession && !reverted && !position?.missed.length && !isCommand(prompt, state.commands)) {
+        const content = await promptBlocks(prompt, attachments, promptCapabilities(pooled.client))
+        if (live.turn.running && !input.signal?.aborted && (await this.handOver(pooled, live, content, input.signal))) {
           const cursor = input.history && advanceCursor(input.history, pooled.cursor, false)
           if (cursor) this.setCursor(poolKey, pooled, cursor)
           this.log("debug", `ACP session ${pooled.sessionId} took a steered message into its running turn`)
           onJoined()
-          return await this.readLiveTurn(poolKey, pooled, live, cursor, input)
+          const reading = this.readLiveTurn(poolKey, pooled, live, cursor, input)
+          // Another message came while this one was being handed over.
+          if (input.key && this.startCancels.delete(input.key)) this.steer(input.key)
+          return { result: await reading }
         }
       }
     } catch (error) {
-      if (!live.turn.released) throw error
-      this.log("debug", `could not steer ACP session ${pooled.sessionId}: ${errorMessage(error)}`)
+      if (!live.turn.released || pooled.live !== live) throw error
+      failure = { error }
+    } finally {
+      input.signal?.removeEventListener("abort", abort)
     }
     await live.turn.settle()
-    for (const update of live.turn.takeBuffered()) input.onUpdate?.(update)
-    return undefined
+    if (pooled.live === live) pooled.live = undefined
+    const unread = reverted ? [] : live.turn.takeBuffered()
+    for (const update of unread) input.onUpdate?.(update)
+    if (input.signal?.aborted) return { result: { stopReason: "cancelled", text: "" } }
+    if (failure) throw failure.error
+    if (unread.some((update) => update.sessionUpdate === "agent_message_chunk")) {
+      input.onUpdate?.({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\n\n" } })
+    }
+    // Read again: a turn that failed takes its message back.
+    return this.unseenPrompt(pooled, input)
+  }
+
+  /** The message and files of this step the agent has not been given. */
+  private unseenPrompt(
+    pooled: PooledSession,
+    input: {
+      prompt: string | { reused: string; system?: string }
+      attachments?: AcpAttachment[]
+      history?: readonly HistoryMessage[]
+    },
+  ): { prompt: string; attachments: AcpAttachment[] } {
+    const attachments = input.attachments ?? []
+    if (typeof input.prompt === "string") return { prompt: input.prompt, attachments }
+    const unseen = input.history && pooled.cursor && unseenTurn(input.history, pooled.cursor)
+    if (!unseen) return { prompt: input.prompt.reused, attachments }
+    const { system } = input.prompt
+    return {
+      prompt: system ? `System instructions:\n${system}\n\n---\n\n${unseen.text}` : unseen.text,
+      // Files are not tied to their message; when the counts disagree, repeating one beats losing one.
+      attachments: attachments.length === unseen.turnFiles ? attachments.slice(attachments.length - unseen.files) : attachments,
+    }
+  }
+
+  /**
+   * Whether the agent took the message into its turn. Throws when that stays unknown: sending it again could make
+   * the agent act on it twice.
+   */
+  private async handOver(
+    pooled: PooledSession,
+    live: NonNullable<PooledSession["live"]>,
+    content: string | ContentBlock[],
+    signal: AbortSignal | undefined,
+  ): Promise<boolean> {
+    const answer = pooled.client.steer(pooled.sessionId, content, this).catch((error: unknown) => {
+      if (agentRefused(error)) return false
+      throw error
+    })
+    // However late, the answer comes while the turn runs or right after it.
+    const overdue = live.turn.over().then(async () => {
+      await sleep(STEER_ANSWER_GRACE_MS)
+      return undefined
+    })
+    const taken = await untilAborted(Promise.race([answer, overdue]), signal)
+    if (taken === undefined && !signal?.aborted) {
+      throw new Error("The agent did not confirm that it received this message. It was not sent again, so the agent does not act on it twice.")
+    }
+    return taken === true
   }
 
   private recordModes(state: AcpServerState, client: AcpClient, sessionId: string) {
@@ -2188,16 +2293,29 @@ export class AcpServerManager {
    * next step hands it the message. Any other agent's turn is cancelled.
    */
   steer(key: string) {
-    const pooled = this.pooledFor(undefined, key).find((entry) => entry.live)
+    const entries = this.pooledFor(undefined, key).filter((entry) => entry.live)
+    const pooled = entries.find((entry) => entry.active > 0 && entry.live?.turn.reading)
+    if (!pooled && entries.some((entry) => entry.live?.turn.released && entry.live.turn.running)) {
+      // The step on its way to the turn was built without this message, so it has to make room in turn.
+      if (this.starting.has(key)) this.startCancels.add(key)
+      return
+    }
     const live = pooled?.live
     // A question the user is looking at belongs to the step that asked it.
     if (!pooled || !live || !pooled.client.canSteer || live.asking) return this.interrupt(key)
-    if (!live.turn.reading) return
     // What still runs reports to the next step, which has not seen these calls start.
     this.recordUnfinishedTools(pooled, live.tools, "released")
+    for (const [id, tool] of live.tools) if (!tool.terminal) live.handedOver.add(id)
     live.tools.clear()
     live.turn.release()
     this.log("debug", `released ACP session ${pooled.sessionId} for a steered message`)
+  }
+
+  /** The user stopped the session: end a turn that is between steps, where no request is left to abort. */
+  abandon(key: string) {
+    // A step on its way to the turn has a request of its own, which a stop aborts.
+    if (this.starting.has(key)) return
+    for (const pooled of this.pooledFor(undefined, key)) this.discardReleased(pooled)
   }
 
   /** End the current ACP turn so OpenCode can deliver its queued steer next. */

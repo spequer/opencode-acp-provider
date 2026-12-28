@@ -104,6 +104,23 @@ function turnStart(history: readonly HistoryMessage[]) {
 }
 
 /**
+ * The part of the current turn a session was not given yet. A step that ended without output leaves no reply
+ * between its message and the next, so the request repeats what the session already has. Undefined when all of the
+ * turn is new, or nothing is.
+ */
+export function unseenTurn(history: readonly HistoryMessage[], cursor: HistoryCursor) {
+  const start = turnStart(history)
+  const seen = history.findIndex(({ id }) => id === newestSeen(cursor))
+  if (seen < start || seen === history.length - 1) return undefined
+  const files = (entries: readonly HistoryMessage[]) =>
+    entries.flatMap(({ message }) => (Array.isArray(message.content) ? message.content : []))
+      .filter((part) => part.type === "file" && !String(part.mediaType ?? "").startsWith("text/")).length
+  const unseen = history.slice(seen + 1)
+  const text = unseen.map(({ message }) => textOf(message)).filter((part) => part.trim()).join("\n\n")
+  return text ? { text, files: files(unseen), turnFiles: files(history.slice(start)) } : undefined
+}
+
+/**
  * Compare a request's history with what an ACP session has seen, and collect what it `missed`. A message that is
  * absent here need not be reverted: a compaction replaces older messages with a checkpoint, and OpenCode leaves out
  * messages the model cannot be sent. Only the host can tell; `likelyReverted` is the answer when it cannot.

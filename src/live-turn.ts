@@ -39,9 +39,14 @@ export class LiveTurn {
     return this.endStep !== undefined
   }
 
-  /** The agent works on with no step reading it. */
+  /** No step is reading the turn, which may meanwhile have ended with output nobody has seen. */
   get released() {
-    return !this.ended && this.endStep === undefined
+    return this.endStep === undefined
+  }
+
+  /** The agent works on, and nothing has told it to stop. */
+  get running() {
+    return !this.ended && !this.signal.aborted
   }
 
   start(done: Promise<PromptResult>) {
@@ -70,10 +75,27 @@ export class LiveTurn {
     this.controller.abort()
   }
 
+  /** A step is on its way to read on, so the turn no longer has to end by itself. */
+  claim() {
+    clearTimeout(this.timer)
+  }
+
+  /** Cancel a turn whose output nobody wants any more. */
+  discard() {
+    this.buffered = []
+    this.reader = () => {}
+    this.cancel()
+  }
+
+  /** Resolves when the turn is over, however it ended. */
+  async over() {
+    await this.done.catch(() => {})
+  }
+
   /** Cancel a turn nobody will read on, and wait until the agent is free. */
   async settle() {
     if (!this.ended) this.cancel()
-    await this.done.catch(() => {})
+    await this.over()
   }
 
   /** What arrived between steps, for a step that cannot join the turn but must not lose it. */
