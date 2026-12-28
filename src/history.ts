@@ -16,6 +16,8 @@ export interface HistoryCursor {
   since?: string[]
   /** The session answered the last message it handled. */
   replied?: boolean
+  /** The user messages up to `id` that may not have reached the session: the agent never answered for them. */
+  uncertain?: string[]
 }
 
 /** What only the host knows about stored messages; request history leaves some out. */
@@ -164,6 +166,37 @@ function render(history: readonly HistoryMessage[], limits: SyncLimits) {
 export function rebuildPrompt(history: readonly HistoryMessage[], prompt: string, limits: SyncLimits) {
   const text = render(history.slice(0, turnStart(history)), limits)
   return text ? `Conversation so far:\n\n${text}\n\n---\n\n${prompt}` : prompt
+}
+
+/** The cursor after a session was offered the conversation's newest messages and never said whether it took them. */
+export function uncertainCursor(history: readonly HistoryMessage[], previous: HistoryCursor | undefined) {
+  const cursor = advanceCursor(history, previous, false)
+  if (!cursor) return undefined
+  const seen = previous ? history.findIndex(({ id }) => id === newestSeen(previous)) : -1
+  const offered = history.slice(Math.max(seen + 1, turnStart(history)))
+  return { ...cursor, uncertain: offered.flatMap(({ id }) => (id === undefined ? [] : [id])) }
+}
+
+/** The turn's prompt, led by the messages before it that the session may or may not have. */
+export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string, limits: SyncLimits) {
+  // When the conversation still ends there, the prompt is those messages: only the user can have asked for that.
+  if (!cursor.uncertain || history.at(-1)?.id === cursor.id) return prompt
+  const text = history
+    .filter(({ id }) => id !== undefined && cursor.uncertain!.includes(id))
+    .map(({ message }) => textOf(message))
+    .filter((part) => part.trim())
+    .join("\n\n")
+    .slice(0, limits.chars)
+  if (!text) return prompt
+  return [
+    "<unconfirmed-message>",
+    "The user sent this earlier, but it is not known whether it reached you. If you have already seen it, do not act on it again.",
+    "",
+    text,
+    "</unconfirmed-message>",
+    "",
+    prompt,
+  ].join("\n")
 }
 
 /** The turn's prompt, led by the messages the session was not part of. */

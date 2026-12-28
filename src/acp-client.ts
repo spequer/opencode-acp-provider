@@ -1229,9 +1229,14 @@ export class AcpClient {
 
   /**
    * Hand a message to the turn the agent is running. False when the agent said it did not take it, so the caller
-   * still has to send it as a prompt; any other failure leaves open whether it did. Has no timeout of its own.
+   * still has to send it as a prompt; any other failure leaves open whether it did. Aborting only stops the wait.
    */
-  async steer(sessionId: string, prompt: string | ContentBlock[], owner?: object): Promise<boolean> {
+  async steer(
+    sessionId: string,
+    prompt: string | ContentBlock[],
+    owner?: object,
+    wait: { timeout?: number; signal?: AbortSignal } = {},
+  ): Promise<boolean> {
     const session = this.sessions.get(sessionId)
     if (!session || !this.matchesOwner(session, owner)) return false
     const result = await this.request(
@@ -1242,7 +1247,7 @@ export class AcpClient {
         // Without this the agent starts a turn of its own, which no request reports the end of.
         _meta: { steering: { idleBehavior: "promptRequired" } },
       },
-      { timeout: 0 },
+      { ...wait, abortGraceMs: 0 },
     )
     if (result?.outcome === "injected") return true
     if (result?.outcome === "promptRequired" || result?.outcome === "failed") return false

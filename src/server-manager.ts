@@ -42,6 +42,8 @@ import {
   newestSeen,
   rebuildPrompt,
   syncLimits,
+  uncertainCursor,
+  uncertainPrompt,
   unseenTurn,
   type ConversationStore,
   type HistoryCursor,
@@ -220,7 +222,8 @@ export interface AcpSessionStore {
 }
 
 /** Count a question the user has not answered yet, so a steer does not take its step away. */
-/** How long an agent may take to answer a steer once the turn it was for is over. */
+/** How long an agent may take to say whether it took a steered message, and once the turn it was for is over. */
+const STEER_ANSWER_MS = 30_000
 const STEER_ANSWER_GRACE_MS = 2_000
 
 async function whileAsking<T>(live: { asking: number }, ask: () => Promise<T>): Promise<T> {
@@ -427,6 +430,7 @@ export class AcpServerManager {
   private contextUsage = new Map<string, { used: number; size?: number }>()
   private onModels?: (server: string) => void
   private onUnsolicited?: (turn: AcpUnsolicitedTurnInfo) => void
+  private steerAnswerMs: number
   private unsolicitedTiming?: UnsolicitedTimingOptions
   private discoverCommands: boolean
   private catalogs = new Map<string, { catalog: AcpCatalog; onModels: () => void }>()
@@ -475,6 +479,8 @@ export class AcpServerManager {
     /** Called when what `sessionState` reports for a conversation may have changed. */
     onSessionState?: (server: string, key: string) => void
     /** Override idle timers for unsolicited turns (primarily for testing). */
+    /** How long to wait for the agent to say whether it took a steered message (primarily for testing). */
+    steerAnswerMs?: number
     unsolicitedTiming?: UnsolicitedTimingOptions
     /**
      * Pool that owns agent processes. Pass `sharedAgentPool()` to share them
@@ -506,6 +512,7 @@ export class AcpServerManager {
     this.onModels = input.onModels
     this.onSessionState = input.onSessionState
     this.onUnsolicited = input.onUnsolicited
+    this.steerAnswerMs = input.steerAnswerMs ?? STEER_ANSWER_MS
     this.unsolicitedTiming = input.unsolicitedTiming
     this.agents = input.agents ?? new AgentPool()
     this.ownsAgents = input.agents === undefined
@@ -590,6 +597,7 @@ export class AcpServerManager {
         ...(typeof value.checkpoint === "string" ? { checkpoint: value.checkpoint } : {}),
         ...(Array.isArray(value.since) ? { since: value.since.filter((id: unknown) => typeof id === "string") } : {}),
         ...(value.replied === true ? { replied: true } : {}),
+        ...(Array.isArray(value.uncertain) ? { uncertain: value.uncertain.filter((id: unknown) => typeof id === "string") } : {}),
       }
     } catch (error) {
       this.log("warn", `could not read how much an ACP session has seen: ${errorMessage(error)}`)
@@ -1526,12 +1534,13 @@ export class AcpServerManager {
         await this.waitControlIdle(k, input.signal)
         if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
         if (input.signal?.aborted) return { stopReason: "cancelled", text: "" }
+        const unseen = joined ?? (pooled.cursor?.uncertain ? this.unseenPrompt(pooled, input) : undefined)
         let prompt =
           typeof input.prompt === "string"
             ? input.prompt
-            : pooled.history === "retained" ? joined?.prompt ?? input.prompt.reused : input.prompt.fresh
+            : pooled.history === "retained" ? unseen?.prompt ?? input.prompt.reused : input.prompt.fresh
         const fresh = pooled.history === "fresh"
-        const attachments = (!fresh && joined?.attachments) || input.attachments || []
+        const attachments = (!fresh && unseen?.attachments) || input.attachments || []
         let missed = false
         if (typeof input.prompt !== "string" && input.history) {
           if (fresh) {
@@ -1540,6 +1549,9 @@ export class AcpServerManager {
             // An agent only recognizes a command at the start of the prompt, so what it missed waits a turn.
             missed = isCommand(prompt, state.commands)
             if (!missed) prompt = catchUpPrompt(position.missed, prompt, this.syncLimits)
+          }
+          if (!fresh && pooled.cursor?.uncertain && !isCommand(prompt, state.commands)) {
+            prompt = uncertainPrompt(input.history, pooled.cursor, prompt, this.syncLimits)
           }
         }
         const instructions = catalog?.instructions
@@ -1691,7 +1703,7 @@ export class AcpServerManager {
       // Whatever only a prompt can do ends the turn: a command, another model, or telling the agent what it missed.
       if (sameSession && !reverted && !position?.missed.length && !isCommand(prompt, state.commands)) {
         const content = await promptBlocks(prompt, attachments, promptCapabilities(pooled.client))
-        if (live.turn.running && !input.signal?.aborted && (await this.handOver(pooled, live, content, input.signal))) {
+        if (live.turn.running && !input.signal?.aborted && (await this.handOver(poolKey, pooled, live, content, input))) {
           const cursor = input.history && advanceCursor(input.history, pooled.cursor, false)
           if (cursor) this.setCursor(poolKey, pooled, cursor)
           this.log("debug", `ACP session ${pooled.sessionId} took a steered message into its running turn`)
@@ -1711,7 +1723,10 @@ export class AcpServerManager {
     await live.turn.settle()
     if (pooled.live === live) pooled.live = undefined
     const unread = reverted ? [] : live.turn.takeBuffered()
-    for (const update of unread) input.onUpdate?.(update)
+    for (const update of unread) {
+      // The prompt that follows in this step may use the same tool ids over again.
+      input.onUpdate?.(update.toolCallId ? { ...update, toolCallId: `${update.toolCallId}:earlier` } : update)
+    }
     if (input.signal?.aborted) return { result: { stopReason: "cancelled", text: "" } }
     if (failure) throw failure.error
     if (unread.some((update) => update.sessionUpdate === "agent_message_chunk")) {
@@ -1747,25 +1762,36 @@ export class AcpServerManager {
    * the agent act on it twice.
    */
   private async handOver(
+    poolKey: string,
     pooled: PooledSession,
     live: NonNullable<PooledSession["live"]>,
     content: string | ContentBlock[],
-    signal: AbortSignal | undefined,
+    input: { history?: readonly HistoryMessage[]; signal?: AbortSignal },
   ): Promise<boolean> {
-    const answer = pooled.client.steer(pooled.sessionId, content, this).catch((error: unknown) => {
-      if (agentRefused(error)) return false
-      throw error
-    })
-    // However late, the answer comes while the turn runs or right after it.
+    const wait = new AbortController()
+    const answer = pooled.client
+      .steer(pooled.sessionId, content, this, { timeout: this.steerAnswerMs, signal: wait.signal })
+      .catch((error: unknown) => {
+        if (agentRefused(error)) return false
+        this.log("debug", `no answer from ACP session ${pooled.sessionId} to a steered message: ${errorMessage(error)}`)
+        return undefined
+      })
     const overdue = live.turn.over().then(async () => {
       await sleep(STEER_ANSWER_GRACE_MS)
       return undefined
     })
-    const taken = await untilAborted(Promise.race([answer, overdue]), signal)
-    if (taken === undefined && !signal?.aborted) {
-      throw new Error("The agent did not confirm that it received this message. It was not sent again, so the agent does not act on it twice.")
+    try {
+      const taken = await untilAborted(Promise.race([answer, overdue]), input.signal)
+      if (taken !== undefined) return taken
+    } finally {
+      wait.abort()
     }
-    return taken === true
+    const cursor = input.history && uncertainCursor(input.history, pooled.cursor)
+    if (cursor) this.setCursor(poolKey, pooled, cursor)
+    if (input.signal?.aborted) return false
+    throw new Error(
+      "The agent did not confirm that it received this message, so its turn was stopped. The message was not sent again in case the agent already acted on it.",
+    )
   }
 
   private recordModes(state: AcpServerState, client: AcpClient, sessionId: string) {

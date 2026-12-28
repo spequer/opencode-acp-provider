@@ -170,7 +170,7 @@ test("relays what a turn said and did when it ended between steps", async () => 
   const second = step(instance, "next")
   expect((await second.result).text).toBe("got:next")
   expect(spoken(second.updates)).toBe("all done\n\ngot:next")
-  expect(second.updates.find((update) => update.toolCallId === "long:result")).toMatchObject({ status: "completed" })
+  expect(second.updates.find((update) => update.toolCallId === "long:result:earlier")).toMatchObject({ status: "completed" })
   expect(await methods()).toEqual(["session/prompt", "session/prompt"])
   const third = step(instance, "again")
   await third.result
@@ -219,11 +219,32 @@ test("stopping a step whose message the agent has not confirmed ends the turn", 
 })
 
 test("does not send a message again when the agent never said whether it took it", async () => {
-  const { instance, methods } = await setup()
+  const { instance, methods, prompts } = await setup(["--steering"], { steerAnswerMs: 100, promptTimeoutMs: 0 })
+  const history = [user("m1", "steer-me")]
+  await released(instance, "steer-me", { history })
+  history.push({ id: "a1", message: { role: "assistant", content: [{ type: "text", text: "[called build]" }] } }, user("m2", "no answer"))
+  const error = await step(instance, "no answer", { history }).result.catch((error: unknown) => error)
+  expect(String(error)).toContain("did not confirm")
+  expect(instance.running("ses")).toBe(false)
+  expect(await methods()).toEqual(["session/prompt", "_session/steering"])
+
+  // OpenCode leaves the failed reply out, so the unconfirmed message comes along with the next one.
+  history.push(user("m3", "next"))
+  await step(instance, "no answer\n\nnext", { history }).result
+  const sent = JSON.stringify((await prompts()).at(-1))
+  expect(sent.match(/no answer/g)).toHaveLength(1)
+  expect(sent).toMatch(/<unconfirmed-message>.*no answer.*<\/unconfirmed-message>\\n\\nnext/)
+
+  history.push(user("m4", "after"))
+  await step(instance, "after", { history: [...history.slice(0, -1), { id: "a3", message: { role: "assistant", content: "ok" } }, user("m4", "after")] }).result
+  expect(JSON.stringify((await prompts()).at(-1))).not.toContain("unconfirmed")
+})
+
+test("gives up on an answer soon after the turn it was for is over", async () => {
+  const { instance } = await setup()
   await released(instance, "steer-me")
   const error = await step(instance, "no answer and end").result.catch((error: unknown) => error)
   expect(String(error)).toContain("did not confirm")
-  expect(await methods()).toEqual(["session/prompt", "_session/steering"])
   expect((await step(instance, "next").result).text).toBe("got:next")
 })
 
