@@ -1,4 +1,4 @@
-# opencode-acp-provider
+# opencode-acp-provider-plus
 
 An OpenCode plugin that makes OpenCode an **Agent Client Protocol (ACP) client**. It starts ACP
 agents such as Antigravity (`agy acp`) over stdio and registers each as a provider, so selecting one
@@ -9,10 +9,31 @@ OpenCode provides the session, history, and UI.
 OpenCode session ──▶ ACP language model ──▶ chat shim ──▶ ACP client (JSON-RPC/stdio) ──▶ agy acp
 ```
 
+## Differences from opencode-acp-provider
+
+This is a fork of [armedi/opencode-acp-provider](https://github.com/armedi/opencode-acp-provider) 1.1.5. Every
+option of the original works unchanged. The additions are also proposed upstream as pull requests.
+
+- [Attachments](#attachments): images and PDFs reach the agent.
+- `reportUsage`: context usage shows in OpenCode ([plugin options](#plugin-options)).
+- [Session modes](#session-modes): `/<server>:mode` switches between modes such as plan and accept-edits.
+- [Agent detection](#agents): installed agents register without a `servers` entry.
+- `excludeModels` hides models by id or wildcard, and a per-server `promptTimeoutMs`
+  ([server options](#server-options)).
+- Agents can schedule a check-in with OpenCode automations instead of waiting inside a turn
+  ([tools](#opencode-tools-inside-acp-agents)).
+- An agent's form questions open in OpenCode's question form (`elicitation`).
+- Models an agent offers later appear without a service restart ([agent processes](#agent-processes)).
+- A [state RPC](#state-rpc-for-gui-clients), used by the
+  [opencode-acp-gui](https://github.com/spequer/opencode-acp-gui) status pill for OpenCode 2.6 Desktop.
+
+To switch from the original, replace its entry in `plugins` and keep the options. Do not load both: they register
+the same plugin and provider ids.
+
 ## Install
 
 ```sh
-opencode plugin add opencode-acp-provider
+opencode plugin add opencode-acp-provider-plus
 ```
 
 Or configure it directly:
@@ -22,7 +43,7 @@ Or configure it directly:
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     {
-      "package": "opencode-acp-provider",
+      "package": "opencode-acp-provider-plus",
       "options": {
         "logLevel": "info",
         "servers": [

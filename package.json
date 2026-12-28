@@ -1,7 +1,7 @@
 {
-  "name": "opencode-acp-provider",
-  "version": "1.1.5",
-  "description": "OpenCode plugin that acts as an Agent Client Protocol (ACP) client and exposes registered ACP agents as model providers.",
+  "name": "opencode-acp-provider-plus",
+  "version": "1.2.0",
+  "description": "OpenCode plugin that runs ACP agents (Claude Code, Codex, Antigravity, Grok, ...) as model providers. Fork of opencode-acp-provider with attachments, usage, session modes, agent detection and more.",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
@@ -13,13 +13,16 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/armedi/opencode-acp-provider.git"
+    "url": "git+https://github.com/spequer/opencode-acp-provider.git"
   },
-  "homepage": "https://github.com/armedi/opencode-acp-provider#readme",
+  "homepage": "https://github.com/spequer/opencode-acp-provider#readme",
   "bugs": {
-    "url": "https://github.com/armedi/opencode-acp-provider/issues"
+    "url": "https://github.com/spequer/opencode-acp-provider/issues"
   },
   "author": "Armedi",
+  "contributors": [
+    "speqz"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test"
@@ -38,7 +41,11 @@
   "keywords": [
     "opencode",
     "acp",
-    "agent-client-protocol"
+    "agent-client-protocol",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "grok"
   ],
   "license": "MIT"
 }
