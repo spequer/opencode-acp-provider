@@ -14,6 +14,7 @@ import {
 } from "./server-manager.ts"
 import { sharedAgentPool } from "./agent-pool.ts"
 import { createShim } from "./shim.ts"
+import { createConversationStore } from "./conversation-store.ts"
 import { syncLimits, toHistory, type HistoryMessage } from "./history.ts"
 import { boundedMessages, historyLimits, recentConversation, textOf } from "./prompt.ts"
 import { createAcpLanguageModel } from "./language-model.ts"
@@ -306,6 +307,7 @@ export default Plugin.define({
 
     manager = new AcpServerManager({
       syncLimits: syncLimits(options),
+      conversations: createConversationStore({ localService: () => readLocalService(), directory: ctx.location.directory }),
       onSessionState: (server, key) => {
         if (disposed || !stateRpc) return
         // The state as of this change: a short turn can finish before the checks below, and reading it

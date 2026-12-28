@@ -8,10 +8,22 @@ export interface HistoryMessage {
 
 /** How far into the OpenCode conversation an ACP session has seen. */
 export interface HistoryCursor {
-  /** The last user message the session was given. */
+  /** The last user message the session was given with everything before it. */
   id: string
   /** The compaction checkpoint the conversation started from at that point, if any. */
   checkpoint?: string
+  /** User messages the session handled after `id` while it still had to be told what other models said. */
+  since?: string[]
+  /** The session's reply to the last message it handled. */
+  reply?: string
+}
+
+/** What only the host knows about stored messages; request history leaves some out. */
+export interface ConversationStore {
+  /** Whether a message is still stored, or undefined when that cannot be told. */
+  exists(sessionID: string, messageID: string): Promise<boolean | undefined>
+  /** The conversation's newest assistant message. */
+  newestReply(sessionID: string): Promise<string | undefined>
 }
 
 /** Replay budget when an agent has to be told what it missed; wider than for a new session, which is a clean start. */
@@ -62,11 +74,28 @@ function isCheckpoint({ message }: HistoryMessage) {
   return typeof text === "string" && text.startsWith(CHECKPOINT)
 }
 
-export function cursorOf(history: readonly HistoryMessage[]): HistoryCursor | undefined {
+/**
+ * The cursor after a session is given the conversation's last user message. When it was not told what it `missed`,
+ * the cursor stays where it was and only notes the message.
+ */
+export function advanceCursor(
+  history: readonly HistoryMessage[],
+  previous: HistoryCursor | undefined,
+  missed: boolean,
+): HistoryCursor | undefined {
   const id = history[lastIndex(history, ({ id, message }) => id !== undefined && message.role === "user")]?.id
-  if (id === undefined) return undefined
-  const checkpoint = history[lastIndex(history, isCheckpoint)]?.id
-  return { id, ...(checkpoint ? { checkpoint } : {}) }
+  if (id === undefined) return previous
+  const checkpoint = missed && previous ? previous.checkpoint : history[lastIndex(history, isCheckpoint)]?.id
+  return {
+    id: missed && previous ? previous.id : id,
+    ...(checkpoint ? { checkpoint } : {}),
+    ...(missed && previous ? { since: [...(previous.since ?? []).filter((since) => since !== id), id] } : {}),
+  }
+}
+
+/** The newest messages a session holds. A revert drops a conversation's newest messages, so it takes these first. */
+export function newestSeen(cursor: HistoryCursor) {
+  return { user: cursor.since?.at(-1) ?? cursor.id, reply: cursor.reply }
 }
 
 /** Where the current turn starts: every user message after the last reply belongs to it. */
@@ -75,25 +104,28 @@ function turnStart(history: readonly HistoryMessage[]) {
 }
 
 /**
- * Compare the conversation with what an ACP session has seen. OpenCode only appends messages, except that a revert
- * drops the newest ones and a compaction replaces the older ones with a checkpoint. So a last-seen message that is
- * gone without a new checkpoint was reverted, and the agent remembers something the user took back.
+ * Compare a request's history with what an ACP session has seen: which of its messages are `absent`, and what it
+ * `missed`. Absent does not mean reverted. A compaction replaces older messages with a checkpoint, and OpenCode leaves
+ * out messages the model cannot be sent, so only the host can tell; `likelyReverted` is the answer when it cannot.
  */
-export function compareHistory(
-  history: readonly HistoryMessage[],
-  cursor: HistoryCursor,
-): { reverted: true } | { reverted: false; missed: HistoryMessage[] } {
-  const end = turnStart(history)
-  const seen = history.findIndex(({ id }) => id === cursor.id)
-  if (seen >= 0) {
-    // The replies right after the last-seen message are the session's own.
-    let start = seen + 1
-    while (start < end && history[start]!.message.role !== "user") start++
-    return { reverted: false, missed: history.slice(start, end) }
-  }
+export function compareHistory(history: readonly HistoryMessage[], cursor: HistoryCursor) {
+  const { user, reply } = newestSeen(cursor)
+  const present = new Set(history.map(({ id }) => id))
   const checkpoint = lastIndex(history, isCheckpoint)
-  if (checkpoint < 0 || history[checkpoint]!.id === cursor.checkpoint) return { reverted: true }
-  return { reverted: false, missed: history.slice(checkpoint, end) }
+  const compacted = checkpoint >= 0 && history[checkpoint]!.id !== cursor.checkpoint
+  const absent = [user, reply].filter((id): id is string => id !== undefined && !present.has(id))
+
+  const position = history.findIndex(({ id }) => id === cursor.id)
+  const end = turnStart(history)
+  const missed: HistoryMessage[] = []
+  // Replies belong to the user message before them, and the first ones after the cursor are the session's own.
+  let own = position >= 0
+  for (let i = position >= 0 ? position + 1 : compacted ? checkpoint : end; i < end; i++) {
+    const entry = history[i]!
+    if (entry.message.role === "user") own = entry.id !== undefined && cursor.since?.includes(entry.id) === true
+    if (!own) missed.push(entry)
+  }
+  return { absent, missed, likelyReverted: absent.includes(user) && !compacted }
 }
 
 function render(history: readonly HistoryMessage[], limits: SyncLimits) {
@@ -107,7 +139,7 @@ function render(history: readonly HistoryMessage[], limits: SyncLimits) {
   return text.length > limits.chars ? `[...earlier history omitted...]\n\n${text.slice(-limits.chars)}` : text
 }
 
-/** The turn's prompt for a session that replaces one whose history was reverted. */
+/** The turn's prompt for a session opened in place of one that held reverted messages. */
 export function rebuildPrompt(history: readonly HistoryMessage[], prompt: string, limits: SyncLimits) {
   const text = render(history.slice(0, turnStart(history)), limits)
   return text ? `Conversation so far:\n\n${text}\n\n---\n\n${prompt}` : prompt

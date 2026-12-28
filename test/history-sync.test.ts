@@ -15,7 +15,8 @@ afterEach(async () => {
 type Row = [id: string, text: string]
 const KEY = "ses_sync"
 
-async function conversation() {
+/** `stored` holds the ids OpenCode still has; without it the lookup is unavailable. */
+async function conversation(stored?: Set<string>, newestReply = () => undefined as string | undefined) {
   const dir = await mkdtemp(join(tmpdir(), "acp-history-"))
   cleanups.push(() => rm(dir, { recursive: true, force: true }))
   const log = join(dir, "rpc.log")
@@ -25,11 +26,14 @@ async function conversation() {
     set: async (key, value) => void entries.set(key, value),
     delete: async (key) => void entries.delete(key),
   }
+  const wakes: string[] = []
   const open = async () => {
     const instance = new AcpServerManager({
       servers: [{ id: "fake", command: [process.execPath, agent, "--rpc-log", log, "--sessions-file", join(dir, "sessions.json")] }],
       defaultCwd: dir,
       sessions,
+      onUnsolicited: ({ token }) => void wakes.push(token),
+      conversations: { exists: async (_key, id) => stored?.has(id), newestReply: async () => newestReply() },
     })
     cleanups.push(() => instance.stop())
     await instance.initialize()
@@ -51,7 +55,7 @@ async function conversation() {
       .map((line) => JSON.parse(line))
       .filter(({ method }) => method === "session/prompt")
       .map(({ params }) => ({ session: params.sessionId as string, text: params.prompt[0].text as string }))
-  return { open, turn, prompts }
+  return { open, turn, prompts, wakes }
 }
 
 const u1: Row = ["u1", "plan apple"]
@@ -124,4 +128,93 @@ test("keeps a slash command first and tells what was missed on the next turn", a
   const sent = await prompts()
   expect(sent[1]!.text).toBe("/compact")
   expect(sent[2]!.text).toContain("Assistant: ok banana")
+})
+
+const checkpoint: Row = ["u9", "<conversation-checkpoint>\n<summary>\nearlier\n</summary>"]
+
+test("notices a revert that a later compaction hides", async () => {
+  const stored = new Set(["u1", "a1", "u2"])
+  const { open, turn, prompts } = await conversation(stored)
+  const instance = await open()
+  await turn(instance, u1)
+  await turn(instance, u1, a1, u2)
+  stored.delete("u2")
+  await turn(instance, checkpoint, u3)
+  const sent = await prompts()
+  expect(sent[2]!.session).not.toBe(sent[1]!.session)
+})
+
+test("keeps the session when a stored message is only left out of the request", async () => {
+  const { open, turn, prompts } = await conversation(new Set(["u1", "u3"]))
+  const instance = await open()
+  await turn(instance, u1)
+  await turn(instance, a1, u3)
+  await turn(instance, checkpoint, u4)
+  expect(new Set((await prompts()).map(({ session }) => session)).size).toBe(1)
+})
+
+test("notices that only the agent's reply was reverted", async () => {
+  const stored = new Set(["u1", "a1"])
+  const { open, turn, prompts } = await conversation(stored, () => "a1")
+  const instance = await open()
+  await turn(instance, u1)
+  await Bun.sleep(5)
+  stored.delete("a1")
+  await turn(instance, u1, u3)
+  const sent = await prompts()
+  expect(sent[1]!.session).not.toBe(sent[0]!.session)
+})
+
+test("notices the revert of a slash command sent before catching up", async () => {
+  const stored = new Set(["u1", "a1", "u2", "b2", "u3"])
+  const { open, turn, prompts } = await conversation(stored)
+  const instance = await open()
+  await turn(instance, u1)
+  await turn(instance, u1, a1, u2, b2, ["u3", "/compact"])
+  stored.delete("u3")
+  await turn(instance, u1, a1, u2, b2, u4)
+  const sent = await prompts()
+  expect(sent[2]!.session).not.toBe(sent[1]!.session)
+  expect(sent[2]!.text).toContain("Assistant: ok banana")
+})
+
+test("replays again when the first prompt after a revert failed", async () => {
+  const { open, turn, prompts } = await conversation()
+  const instance = await open()
+  await turn(instance, u1)
+  await turn(instance, u1, a1, u2)
+  await expect(turn(instance, u1, a1, ["u3", "fail"])).rejects.toThrow()
+  await turn(instance, u1, a1, ["u3", "fail"], u4)
+  const sent = await prompts()
+  expect(sent[3]!.session).toBe(sent[2]!.session)
+  expect(sent[3]!.text).toStartWith("Conversation so far:\n\nUser: plan apple")
+})
+
+test("does not compact a session that holds reverted messages", async () => {
+  const stored = new Set(["u1"])
+  const { open, turn } = await conversation(stored)
+  const instance = await open()
+  await turn(instance, u1)
+  stored.delete("u1")
+  expect(await instance.compact({ server: "fake", key: KEY })).toEqual({ status: "no-session" })
+})
+
+test("does not skip what was missed when a background result arrives first", async () => {
+  const { open, turn, prompts, wakes } = await conversation()
+  const instance = await open()
+  const job: Row = ["u1", "claude-background-shell"]
+  await turn(instance, job)
+  for (let i = 0; i < 100 && !wakes.length; i++) await Bun.sleep(20)
+  const wake: Row = ["u3", "Background command finished"]
+  await instance.run({
+    server: "fake",
+    key: KEY,
+    prompt: { fresh: "unused", reused: "unused" },
+    continuation: wakes[0]!,
+    history: toHistory([job, a1, u2, b2, wake].map(([id, text]) => ({ id, role: id.startsWith("u") ? "user" : "assistant", content: text }))),
+  })
+  await turn(instance, job, a1, u2, b2, wake, a3, u4)
+  const last = (await prompts()).at(-1)!.text
+  expect(last).toContain("User: plan banana\n\nAssistant: ok banana\n</missed-conversation>")
+  expect(last).not.toContain("Assistant: done")
 })

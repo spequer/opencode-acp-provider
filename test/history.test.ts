@@ -1,42 +1,46 @@
 import { expect, test } from "bun:test"
-import { catchUpPrompt, compareHistory, cursorOf, rebuildPrompt, syncLimits, toHistory } from "../src/history.ts"
+import { advanceCursor, catchUpPrompt, compareHistory, rebuildPrompt, syncLimits, toHistory, type HistoryCursor } from "../src/history.ts"
 
 const limits = syncLimits({})
 const user = (id: string, text = id) => ({ id, role: "user", content: [{ type: "text", text }] })
 const reply = (id: string, text = id) => ({ id, role: "assistant", content: [{ type: "text", text }] })
 const checkpoint = (id: string) => user(id, `<conversation-checkpoint>\n<summary>\nsummary ${id}\n</summary>`)
-const missedIds = (messages: Parameters<typeof toHistory>[0], cursor: { id: string; checkpoint?: string }) => {
-  const position = compareHistory(toHistory(messages), cursor)
-  return position.reverted ? "reverted" : position.missed.map(({ id }) => id)
+const compare = (messages: Parameters<typeof toHistory>[0], cursor: HistoryCursor) => {
+  const { missed, ...rest } = compareHistory(toHistory(messages), cursor)
+  return { ...rest, missed: missed.map(({ id }) => id) }
 }
+const nothing = { absent: [], missed: [], likelyReverted: false }
 
 test("finds nothing missed while one agent answers", () => {
-  expect(missedIds([user("u1"), reply("a1"), user("u2")], { id: "u1" })).toEqual([])
-  expect(missedIds([user("u1"), reply("a1"), user("shell"), user("u2")], { id: "u1" })).toEqual([])
-  expect(missedIds([user("u1")], { id: "u1" })).toEqual([])
+  expect(compare([user("u1"), reply("a1"), user("u2")], { id: "u1", reply: "a1" })).toEqual(nothing)
+  expect(compare([user("u1"), reply("a1"), user("shell"), user("u2")], { id: "u1" })).toEqual(nothing)
+  expect(compare([user("u1")], { id: "u1" })).toEqual(nothing)
 })
 
-test("finds the turns another model answered, but not the agent's own reply", () => {
-  expect(missedIds([user("u1"), reply("a1"), user("u2"), reply("b2"), user("u3"), reply("b3"), user("u4")], { id: "u1" }))
-    .toEqual(["u2", "b2", "u3", "b3"])
+test("finds the turns another model answered, but not the agent's own", () => {
+  const messages = [user("u1"), reply("a1"), user("u2"), reply("b2"), user("u3"), reply("a3"), user("u4"), reply("b4"), user("u5")]
+  expect(compare(messages, { id: "u1" }).missed).toEqual(["u2", "b2", "u3", "a3", "u4", "b4"])
+  expect(compare(messages, { id: "u1", since: ["u3"] }).missed).toEqual(["u2", "b2", "u4", "b4"])
 })
 
-test("finds a revert of a message the agent saw", () => {
-  expect(missedIds([user("u1"), reply("a1"), user("u3")], { id: "u2" })).toBe("reverted")
-  expect(missedIds([checkpoint("c1"), user("u3")], { id: "u2", checkpoint: "c1" })).toBe("reverted")
-  expect(missedIds([user("u1"), user("u3")], { id: "u2", checkpoint: "c1" })).toBe("reverted")
+test("reports the seen messages a request lacks", () => {
+  expect(compare([user("u1"), reply("a1"), user("u3")], { id: "u2" })).toEqual({ absent: ["u2"], missed: [], likelyReverted: true })
+  expect(compare([user("u1"), user("u2")], { id: "u1", reply: "a1" })).toEqual({ absent: ["a1"], missed: [], likelyReverted: false })
+  expect(compare([user("u1"), reply("a1"), user("u4")], { id: "u1", since: ["u3"] }).absent).toEqual(["u3"])
+  expect(compare([checkpoint("c1"), user("u3")], { id: "u2", checkpoint: "c1" }).likelyReverted).toBe(true)
 })
 
-test("tells a compaction from a revert", () => {
-  expect(missedIds([checkpoint("c1"), user("u3")], { id: "u2" })).toEqual([])
-  expect(missedIds([checkpoint("c2"), user("u3"), reply("b3"), user("u4")], { id: "u2", checkpoint: "c1" }))
+test("takes a new checkpoint for a compaction and delivers it with what followed", () => {
+  expect(compare([checkpoint("c1"), user("u3")], { id: "u2" })).toEqual({ absent: ["u2"], missed: [], likelyReverted: false })
+  expect(compare([checkpoint("c2"), user("u3"), reply("b3"), user("u4")], { id: "u2", checkpoint: "c1" }).missed)
     .toEqual(["c2", "u3", "b3"])
 })
 
-test("remembers the last user message with an id and the checkpoint before it", () => {
-  expect(cursorOf(toHistory([user("u1"), reply("a1")]))).toEqual({ id: "u1" })
-  expect(cursorOf(toHistory([checkpoint("c1"), user("u2"), { role: "user", content: "injected" }]))).toEqual({ id: "u2", checkpoint: "c1" })
-  expect(cursorOf(toHistory([{ role: "user", content: "old host" }]))).toBeUndefined()
+test("advances to the last user message, or only notes it while something is still missed", () => {
+  const history = toHistory([checkpoint("c1"), user("u2"), { role: "user", content: "injected" }])
+  expect(advanceCursor(history, { id: "u1", since: ["x"], reply: "a1" }, false)).toEqual({ id: "u2", checkpoint: "c1" })
+  expect(advanceCursor(history, { id: "u1", since: ["x"], reply: "a1" }, true)).toEqual({ id: "u1", since: ["x", "u2"] })
+  expect(advanceCursor(toHistory([{ role: "user", content: "old host" }]), undefined, false)).toBeUndefined()
 })
 
 test("renders text, tool calls and attachments, and keeps the newest part within the budget", () => {
