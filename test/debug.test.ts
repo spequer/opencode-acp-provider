@@ -21,3 +21,20 @@ test("a reloaded plugin writes on through the log file that is already open", as
   expect((await new Response(child.stdout).text()).trim()).toBe("1 true")
   expect(await readFile(file, "utf8")).toMatch(/ a one\n.* b two\n$/)
 })
+
+test("a reload tries again a log file that could not be opened", async () => {
+  const dir = join(await mkdtemp(join(tmpdir(), "acp-log-")), "later")
+  const source = fileURLToPath(new URL("../src/debug.ts", import.meta.url))
+  const script = `
+    const load = (n) => import(${JSON.stringify(source)} + "?" + n)
+    const idle = () => [...globalThis[Symbol.for("opencode-acp-provider.log.v1")].values()][0].queue
+    ;(await load(1)).debugLog("a", "lost")
+    await idle()
+    require("node:fs").mkdirSync(${JSON.stringify(dir)})
+    ;(await load(2)).debugLog("b", "kept")
+    await idle()
+  `
+  const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, OPENCODE_ACP_PROVIDER_LOG: join(dir, "p.log") } })
+  expect(await child.exited).toBe(0)
+  expect(await readFile(join(dir, "p.log"), "utf8")).toMatch(/^\S+ b kept\n$/)
+})

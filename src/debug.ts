@@ -30,6 +30,8 @@ interface LogState {
 const states = ((globalThis as Record<symbol, unknown>)[Symbol.for("opencode-acp-provider.log.v1")] ??= new Map()) as Map<string, LogState>
 let state = states.get(FILE)!
 if (!state) states.set(FILE, (state = { queue: Promise.resolve(), bytes: 0, handle: undefined }))
+// A reload tries again a file that could not be opened.
+if (state.handle === null) state.handle = undefined
 
 /**
  * Open the log, refusing a file this user does not own or that is not a
