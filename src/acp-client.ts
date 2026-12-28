@@ -152,6 +152,8 @@ interface AgentHandshake {
     [key: string]: unknown
   }
   authMethods: unknown
+  /** The agent takes a message into its running turn through `_session/steering`. */
+  steering: boolean
 }
 
 /**
@@ -503,6 +505,7 @@ export class AcpClient {
         agentInfo: result?.agentInfo,
         agentCapabilities: result?.agentCapabilities ?? {},
         authMethods: result?.authMethods ?? [],
+        steering: result?._meta?.steering?.supported === true || result?.agentCapabilities?._meta?.steering?.supported === true,
       }
       this.log("debug", `initialized ACP agent ${JSON.stringify(this.handshake.agentInfo ?? {})}`)
       return this.handshake
@@ -1218,6 +1221,26 @@ export class AcpClient {
         current.requestPermission = undefined
       }
     }
+  }
+
+  get canSteer() {
+    return this.handshake?.steering === true
+  }
+
+  /**
+   * Hand a message to the turn the agent is running. False when the agent did not take it, so the caller still
+   * has to send it as a prompt.
+   */
+  async steer(sessionId: string, prompt: string | ContentBlock[], owner?: object): Promise<boolean> {
+    const session = this.sessions.get(sessionId)
+    if (!session || !this.matchesOwner(session, owner)) return false
+    const result = await this.request("_session/steering", {
+      sessionId,
+      prompt: typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt,
+      // Without this the agent starts a turn of its own, which no request reports the end of.
+      _meta: { steering: { idleBehavior: "promptRequired" } },
+    })
+    return result?.outcome === "injected"
   }
 
   /** Ask the agent to end the running turn; `session/prompt` then resolves with `cancelled`. */

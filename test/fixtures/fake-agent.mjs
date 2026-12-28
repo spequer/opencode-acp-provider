@@ -164,6 +164,7 @@ function handle(message) {
               : {}),
           },
           authMethods: [],
+          ...(process.argv.includes("--steering") ? { _meta: { steering: { supported: true } } } : {}),
         },
       })
     }
@@ -317,6 +318,19 @@ function handle(message) {
         }, Number(argument("--delay-close")))
       }
       return send({ jsonrpc: "2.0", id: message.id, result: {} })
+    case "_session/steering": {
+      const { sessionId, prompt } = message.params
+      const turn = runningTurns.get(sessionId)
+      if (!turn) return send({ jsonrpc: "2.0", id: message.id, result: { outcome: "promptRequired", reason: "noRunningTurn" } })
+      const text = prompt.map((block) => block.text ?? block.type).join("\n")
+      send({ jsonrpc: "2.0", id: message.id, result: { outcome: "injected" } })
+      update(sessionId, { sessionUpdate: "tool_call_update", toolCallId: "long", status: "completed", rawOutput: { stdout: "built" } })
+      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `steered:${text}` } })
+      if (text.includes("keep going")) return
+      runningTurns.delete(sessionId)
+      send({ jsonrpc: "2.0", id: turn.id, result: { stopReason: "end_turn" } })
+      return
+    }
     case "session/prompt": {
       const sessionId = message.params?.sessionId
       if (closedSessions.has(sessionId)) {
@@ -706,6 +720,9 @@ function handle(message) {
       if (/\bsteer-me\b/i.test(text)) {
         // Hold the turn open until the client cancels it.
         runningTurns.set(sessionId, { id: message.id, text })
+        if (process.argv.includes("--steering")) {
+          update(sessionId, { sessionUpdate: "tool_call", toolCallId: "long", title: "build", kind: "execute", status: "in_progress", rawInput: { command: "build" } })
+        }
         update(sessionId, { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "working" } })
         return
       }
