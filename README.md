@@ -13,6 +13,7 @@ OpenCode session ──▶ ACP language model ──▶ chat shim ──▶ ACP 
 
 This is a fork of [armedi/opencode-acp-provider](https://github.com/armedi/opencode-acp-provider) 1.1.5. Every
 option of the original works unchanged. Most additions are also proposed upstream as pull requests.
+Releases are published to npm from GitHub Actions, with provenance.
 
 - [Attachments](#attachments): images and PDFs reach the agent.
 - `reportUsage`: context usage shows in OpenCode ([plugin options](#plugin-options)).
