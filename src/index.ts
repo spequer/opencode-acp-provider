@@ -739,7 +739,11 @@ export default Plugin.define({
       // HTTP requests when the server cannot register an AI SDK provider.
       registrations.push(
         await ctx.session.hook("context", (event) => {
-          if (!serverForProvider.has(event.model.providerID)) return
+          if (!serverForProvider.has(event.model.providerID)) {
+            // A steered message went to a provider of another kind, so no step will read on from the agent's turn.
+            if (event.sessionID) manager.abandon(event.sessionID)
+            return
+          }
           if (event.sessionID) {
             const token = continuationTokenOf(event.messages, event.sessionID, manager)
             if (token) continuations.set(event.sessionID, token)

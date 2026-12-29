@@ -323,6 +323,55 @@ test("passes the conversation from the context hook to the agent's turn", async 
   }
 })
 
+test("ends the turn a steer released when the message goes to a provider that is not an ACP agent", async () => {
+  const hooks = new Map<string, (event: any) => Promise<void> | void>()
+  const registration = { dispose: async () => {} }
+  let sdkHook: ((event: any) => void) | undefined
+  const dir = await mkdtemp(join(tmpdir(), "acp-other-provider-"))
+  const log = join(dir, "rpc.jsonl")
+  const cleanup = await plugin.setup({
+    location: { directory: tmpdir() },
+    options: {
+      skills: false, mcp: false, commands: false, logLevel: "error",
+      servers: [{ id: "fake", command: [process.execPath, agent, "--steering", "--rpc-log", log] }],
+    },
+    provider: { transform: async () => registration, async reload() {} },
+    aisdk: {
+      async hook(_name: string, handler: (event: any) => void) {
+        sdkHook = handler
+        return registration
+      },
+    },
+    session: {
+      async hook(name: string, handler: (event: any) => void) {
+        hooks.set(name, handler)
+        return registration
+      },
+    },
+  } as unknown as Plugin.Context)
+  const cancelled = async () => (await readFile(log, "utf8")).includes('"session/cancel"')
+  try {
+    const sdkEvent: any = { package: "acp", model: { providerID: "acp-fake", modelID: "fake::fast" } }
+    sdkHook!(sdkEvent)
+    const model = sdkEvent.sdk.languageModel()
+    const messages = [{ id: "u1", role: "user", content: [{ type: "text", text: "steer-me" }] }]
+    const context = { sessionID: "ses_other", system: [], messages }
+    await hooks.get("context")!({ ...context, model: { providerID: "acp-fake", modelID: "fake::fast" } })
+    const { stream } = await model.doStream({ prompt: messages, headers: { "x-opencode-session-id": "ses_other" } })
+    const reader = stream.getReader()
+    while ((await reader.read()).value?.type !== "tool-call") {}
+    await hooks.get("prompt")!({ sessionID: "ses_other", delivery: "steer", prompt: { text: "for the other one" } })
+    while (!(await reader.read()).done) {}
+    expect(await cancelled()).toBe(false)
+
+    await hooks.get("context")!({ ...context, model: { providerID: "openai", modelID: "gpt" } })
+    while (!(await cancelled())) await Bun.sleep(5)
+  } finally {
+    await cleanup?.()
+    await rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+})
+
 test("only a lone background wake attaches its continuation to the turn", async () => {
   const hooks = new Map<string, (event: any) => void>()
   const registration = { dispose: async () => {} }

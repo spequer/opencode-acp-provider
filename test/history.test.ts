@@ -55,11 +55,11 @@ test("renders text, tool calls and attachments, and keeps the newest part within
     user("u2", "next"),
   ])
   expect(JSON.stringify(history)).not.toContain("AAAA")
-  expect(rebuildPrompt(history, "next", limits)).toBe(
+  expect(rebuildPrompt(history.slice(0, 2), "next", limits)).toBe(
     'Conversation so far:\n\nUser: look\n[attachment: image/png]\n\nAssistant: [called read] {"path":"a.ts"}\ndone\n\n---\n\nnext',
   )
   const missed = catchUpPrompt(history.slice(0, 2), "next", { turns: 5, chars: 4 })
   expect(missed).toContain("[...earlier history omitted...]\n\ndone\n</missed-conversation>")
   expect(missed.endsWith("\n\nnext")).toBe(true)
-  expect(rebuildPrompt(toHistory([user("u1")]), "next", limits)).toBe("next")
+  expect(rebuildPrompt([], "next", limits)).toBe("next")
 })

@@ -256,6 +256,35 @@ test("sends the message as a prompt when the agent refuses it", async () => {
   expect(await methods()).toEqual(["session/prompt", "_session/steering", "session/prompt"])
 })
 
+test("opens a new session and replays when the agent no longer knows the one it was working in", async () => {
+  const { instance, methods, prompts } = await setup()
+  const history = [user("m1", "plan apple")]
+  await released(instance, "steer-me", { history })
+  history.push({ id: "a1", message: { role: "assistant", content: "[called build]" } }, user("m2", "forgotten"))
+  expect((await step(instance, "forgotten", { history }).result).stopReason).toBe("end_turn")
+  expect(await methods()).toEqual(["session/prompt", "_session/steering", "session/prompt"])
+  expect(JSON.stringify((await prompts()).at(-1))).toContain("Conversation so far:\\n\\nUser: plan apple")
+  expect(instance.running("ses")).toBe(false)
+})
+
+test("does not go back to a session the agent forgot when the user stops while it is being replaced", async () => {
+  const { instance } = await setup()
+  await released(instance, "steer-me")
+  const [pooled] = [...(instance as any).pools.values()]
+  const { sessionId } = pooled
+  const stop = new AbortController()
+  const cancelTurn = pooled.client.cancelTurn.bind(pooled.client)
+  pooled.client.cancelTurn = (...args: unknown[]) => {
+    stop.abort()
+    cancelTurn(...args)
+  }
+  expect((await step(instance, "forgotten", { signal: stop.signal }).result).stopReason).toBe("cancelled")
+  expect(await instance.compact({ server: "a", key: "ses" })).toEqual({ status: "no-session" })
+  await step(instance, "next").result
+  const [current] = [...(instance as any).pools.values()]
+  expect(current.sessionId).not.toBe(sessionId)
+})
+
 test("a message sent while another is handed over gets a step of its own", async () => {
   const { instance, methods } = await setup()
   await released(instance, "steer-me")

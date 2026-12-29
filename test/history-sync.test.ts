@@ -55,7 +55,7 @@ async function conversation(stored?: Set<string>) {
       .map((line) => JSON.parse(line))
       .filter(({ method }) => method === "session/prompt")
       .map(({ params }) => ({ session: params.sessionId as string, text: params.prompt[0].text as string }))
-  return { open, turn, prompts, wakes }
+  return { open, turn, prompts, wakes, entries }
 }
 
 const u1: Row = ["u1", "plan apple"]
@@ -175,6 +175,54 @@ test("notices the revert of a slash command sent before catching up", async () =
   const sent = await prompts()
   expect(sent[2]!.session).not.toBe(sent[1]!.session)
   expect(sent[2]!.text).toContain("Assistant: ok banana")
+})
+
+test("keeps a slash command first after a revert and replays on the next turn, also across a restart", async () => {
+  const { open, turn, prompts } = await conversation()
+  const first = await open()
+  await turn(first, u1)
+  await turn(first, u1, a1, u2)
+  const command: Row = ["u3", "/compact"]
+  await turn(first, u1, a1, command)
+  await first.stop()
+  const second = await open()
+  await turn(second, u1, a1, command, a3, u4)
+  await turn(second, u1, a1, command, a3, u4, ["a4", "ok"], ["u5", "bye"])
+  const sent = await prompts()
+  expect(sent[2]!.session).not.toBe(sent[1]!.session)
+  expect(sent[2]!.text).toBe("/compact")
+  expect(sent[3]).toEqual({
+    session: sent[2]!.session,
+    text: "Conversation so far:\n\nUser: plan apple\n\nAssistant: ok apple\n\n---\n\nthanks",
+  })
+  expect(sent[4]!.text).toBe("bye")
+})
+
+test("still replays when a stop and a restart came before the first prompt after a revert", async () => {
+  const { open, turn, prompts, entries } = await conversation()
+  const first = await open()
+  await turn(first, u1)
+  await turn(first, u1, a1, u2)
+  const before = [...entries.values()]
+  const stop = new AbortController()
+  const client = [...(first as any).pools.values()][0].client
+  const newSession = client.newSession.bind(client)
+  client.newSession = async (...args: unknown[]) => {
+    const session = await newSession(...args)
+    stop.abort()
+    return session
+  }
+  const stopped = await first.run({
+    server: "fake", key: KEY, sessionKey: KEY, prompt: { fresh: "x", reused: "x" }, signal: stop.signal,
+    history: toHistory([u1, a1, u3].map(([id, content]) => ({ id, role: id.startsWith("u") ? "user" : "assistant", content }))),
+  })
+  expect(stopped.stopReason).toBe("cancelled")
+  expect([...entries.values()]).toEqual(before)
+  await first.stop()
+  await turn(await open(), u1, a1, u3)
+  const sent = await prompts()
+  expect(sent).toHaveLength(3)
+  expect(sent[2]!.text).toStartWith("Conversation so far:\n\nUser: plan apple")
 })
 
 test("replays again when the first prompt after a revert failed", async () => {
