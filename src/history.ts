@@ -64,6 +64,38 @@ function outline(part: { type?: string; [key: string]: unknown }): Array<{ type:
   return []
 }
 
+/** The conversations of recent requests, without holding on to the text of more than a few long ones. */
+export function createHistoryCache(maxSessions = 64, maxChars = 8_000_000) {
+  const entries = new Map<string, { history: HistoryMessage[]; chars: number; read: boolean }>()
+  let total = 0
+  const remove = (key: string) => {
+    total -= entries.get(key)?.chars ?? 0
+    entries.delete(key)
+  }
+  return {
+    get(key: string): readonly HistoryMessage[] | undefined {
+      const entry = entries.get(key)
+      if (entry) entry.read = true
+      return entry?.history
+    },
+    set(key: string, history: HistoryMessage[]) {
+      remove(key)
+      const chars = history.reduce((sum, { message }) => sum + textOf(message).length, 0)
+      entries.set(key, { history, chars, read: false })
+      total += chars
+      for (const [oldest, { read }] of entries) {
+        if (oldest === key) break
+        // One that was not read yet belongs to a request on its way, which only the session count may cost it.
+        if (entries.size > maxSessions || (total > maxChars && read)) remove(oldest)
+      }
+    },
+    clear() {
+      entries.clear()
+      total = 0
+    },
+  }
+}
+
 function lastIndex(history: readonly HistoryMessage[], matches: (entry: HistoryMessage) => boolean) {
   for (let i = history.length - 1; i >= 0; i--) if (matches(history[i]!)) return i
   return -1
@@ -107,6 +139,12 @@ function turnStart(history: readonly HistoryMessage[]) {
   return lastIndex(history, ({ message }) => message.role !== "user") + 1
 }
 
+/** How many of a request's attachments these messages brought. */
+function countFiles(entries: readonly HistoryMessage[]) {
+  return entries.flatMap(({ message }) => (Array.isArray(message.content) ? message.content : []))
+    .filter((part) => part.type === "file" && !String(part.mediaType ?? "").startsWith("text/")).length
+}
+
 /**
  * The part of the current turn a session was not given yet. A step that ended without output leaves no reply
  * between its message and the next, so the request repeats what the session already has. Undefined when all of the
@@ -116,13 +154,10 @@ export function unseenTurn(history: readonly HistoryMessage[], cursor: HistoryCu
   const start = turnStart(history)
   const seen = history.findIndex(({ id }) => id === newestSeen(cursor))
   if (seen < start || seen === history.length - 1) return undefined
-  const files = (entries: readonly HistoryMessage[]) =>
-    entries.flatMap(({ message }) => (Array.isArray(message.content) ? message.content : []))
-      .filter((part) => part.type === "file" && !String(part.mediaType ?? "").startsWith("text/")).length
   const unseen = history.slice(seen + 1)
   const text = unseen.map(({ message }) => textOf(message)).filter((part) => part.trim()).join("\n\n")
   const uncertain = doubted ? history.findIndex(({ id }, i) => i >= start && isUncertain(cursor, id)) : -1
-  return text ? { text, files: files(uncertain >= 0 ? history.slice(uncertain) : unseen), turnFiles: files(history.slice(start)) } : undefined
+  return text ? { text, files: countFiles(uncertain >= 0 ? history.slice(uncertain) : unseen), turnFiles: countFiles(history.slice(start)) } : undefined
 }
 
 /**
@@ -187,23 +222,51 @@ function isUncertain(cursor: HistoryCursor, id: string | undefined) {
   return id !== undefined && cursor.uncertain?.includes(id) === true
 }
 
-/** The turn's prompt, led by the messages before it that the session may or may not have. */
-export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string) {
+/** Quotes the messages the session may or may not have. */
+function uncertainNote(history: readonly HistoryMessage[], cursor: HistoryCursor) {
   const text = history
     .filter(({ id }) => isUncertain(cursor, id))
     .map(({ message }) => textOf(message))
     .filter((part) => part.trim())
     .join("\n\n")
-  if (!text) return prompt
-  const note = [
+  if (!text) return undefined
+  return [
     "<unconfirmed-message>",
     "The user sent this earlier, but it is not known whether it reached you. If you have already seen it, do not act on it again.",
     "",
     text,
     "</unconfirmed-message>",
   ].join("\n")
+}
+
+/** The turn's prompt, led by the messages before it that the session may or may not have. */
+export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string) {
+  const note = uncertainNote(history, cursor)
+  if (!note) return prompt
   // OpenCode can continue a session without a new message; the prompt then only repeats the one in doubt.
   return isUncertain(cursor, history.at(-1)?.id) ? note : `${note}\n\n${prompt}`
+}
+
+/**
+ * The turn's prompt for a session that `cursor` says was told nothing but its own turns. Messages an earlier session
+ * may have acted on are kept apart, wherever they are, so they are not taken for a new request.
+ */
+export function replayPrompt(
+  history: readonly HistoryMessage[],
+  cursor: HistoryCursor,
+  prompt: { reused: string; system?: string },
+  limits: SyncLimits,
+) {
+  const turn = history.slice(turnStart(history))
+  const unseen = turn.filter(({ id }) => !isUncertain(cursor, id) && (id === undefined || !cursor.since?.includes(id)))
+  const note = uncertainNote(history, cursor)
+  let latest = prompt.reused
+  if (unseen.length < turn.length) {
+    const text = unseen.map(({ message }) => textOf(message)).filter((part) => part.trim()).join("\n\n")
+    if (text || note) latest = [prompt.system && `System instructions:\n${prompt.system}`, text].filter(Boolean).join("\n\n---\n\n")
+  }
+  const earlier = compareHistory(history, cursor).missed.filter(({ id }) => !isUncertain(cursor, id))
+  return rebuildPrompt(earlier, [note, latest].filter(Boolean).join("\n\n"), limits)
 }
 
 /** The turn's prompt, led by the messages the session was not part of. */
