@@ -41,6 +41,7 @@ import {
   compareHistory,
   newestSeen,
   rebuildPrompt,
+  UNTOLD,
   syncLimits,
   uncertainCursor,
   uncertainPrompt,
@@ -279,6 +280,8 @@ interface PooledSession {
   cursor?: HistoryCursor
   /** The session replaced one that held reverted messages, so its first prompt replays the conversation. */
   replay?: boolean
+  /** The agent no longer knows the session, so the next prompt needs a new one. */
+  forgotten?: boolean
   mcpServers?: AcpMcpServer[]
   cwd: string
   queue: Promise<unknown>
@@ -929,6 +932,8 @@ export class AcpServerManager {
     // The replacement applied the stored choice itself when it could read it; otherwise it is still pending.
     pooled.storedModePending = !choiceKnown
     pooled.history = "fresh"
+    pooled.forgotten = false
+    const followed = pooled.cursor !== undefined
     pooled.cursor = undefined
     pooled.selection = selection
     pooled.mcpScope = catalog?.scope
@@ -942,7 +947,9 @@ export class AcpServerManager {
       pooled.mcpServers = lease.servers
       pooled.mcpRelease = lease.release
     }
-    await this.rememberSession(this.storeKey(poolKey, pooled.mcpScope), session.sessionId)
+    // Stored with the cursor once it has been told the conversation; a restart before that goes back to the old
+    // session, whose cursor says what to do.
+    if (!followed) await this.rememberSession(this.storeKey(poolKey, pooled.mcpScope), session.sessionId)
     await pooled.client.closeSession(oldSession, this).catch(() => {})
   }
 
@@ -1106,7 +1113,8 @@ export class AcpServerManager {
       }
       const catalog = await discovery
       this.assertLive()
-      if (cached && this.discoverCommands) {
+      // Without a match for `models` this is a retry, which has to ask the agent what it offers now.
+      if (cached && (this.discoverCommands || !this.visibleModels(config, catalog).models.length)) {
         await this.withDiscoverySession(state, client, (session) => this.addModels(state, catalog, session.models)).catch(
           (error) => {
             this.log("debug", `could not discover ACP commands for "${config.id}": ${errorMessage(error)}`)
@@ -1127,8 +1135,19 @@ export class AcpServerManager {
         state.retryable = false
         throw new Error(`ACP server "${config.id}" does not expose an ACP model selector; use "default" or omit "model"`)
       }
+      state.efforts = catalog.efforts
+      const onModels = () => {
+        const visible = this.visibleModels(config, catalog)
+        if (!visible.models.length) return
+        Object.assign(state, visible)
+        state.error = undefined
+        this.onModels?.(config.id)
+      }
+      // Before the check below: an agent can offer a listed model later.
+      this.forgetCatalog(config.id)
+      catalog.onModels.add(onModels)
+      this.catalogs.set(config.id, { catalog, onModels })
       if (!models.length) {
-        state.retryable = false
         const excluded = exclusionPatterns(config.id, config.excludeModels)
         const filters = [
           config.models?.length ? `"models" (${config.models.join(", ")})` : "",
@@ -1146,15 +1165,7 @@ export class AcpServerManager {
       state.sharedModels = sharedModels
       state.defaultModel = catalog.defaultModel
       state.modelConfigID = catalog.modelConfigID
-      state.efforts = catalog.efforts
       state.effortConfigID = catalog.effortConfigID
-      const onModels = () => {
-        Object.assign(state, this.visibleModels(config, catalog))
-        this.onModels?.(config.id)
-      }
-      this.forgetCatalog(config.id)
-      catalog.onModels.add(onModels)
-      this.catalogs.set(config.id, { catalog, onModels })
       state.initialized = true
       state.error = undefined
       this.log("info", `ACP server "${config.id}" ready with ${models.length} model(s)`)
@@ -1486,6 +1497,7 @@ export class AcpServerManager {
         }
         const joined = await this.joinLiveTurn(state, pooled, poolKey, input, { model, effort }, catalog, finishStarting)
         if (joined && joined !== "ended") return joined.result
+        const { forgotten } = pooled
         const k = modeKey(pooled.server, pooled.key)
         let selecting = false
         let position: Awaited<ReturnType<AcpServerManager["followHistory"]>> | undefined
@@ -1496,7 +1508,7 @@ export class AcpServerManager {
           if (input.signal?.aborted) return
           selecting = true
           // Read here: an earlier queued turn moves the cursor.
-          if (input.history && pooled.cursor && pooled.history === "retained") {
+          if (!forgotten && input.history && pooled.cursor && pooled.history === "retained") {
             position = await this.followHistory(pooled, pooled.cursor, input.history)
             this.assertLive()
             if (pooled.broken) throw new Error(`ACP session ${pooled.sessionId} is no longer usable`)
@@ -1505,8 +1517,8 @@ export class AcpServerManager {
           if (position?.reverted) {
             this.log("debug", `messages ACP session ${pooled.sessionId} had seen were reverted; replaying in a fresh session`)
           }
-          await this.select(state, pooled, { model, effort }, poolKey, catalog, position?.reverted)
-          if (position?.reverted) pooled.replay = true
+          await this.select(state, pooled, { model, effort }, poolKey, catalog, forgotten || position?.reverted)
+          if (forgotten || position?.reverted) pooled.replay = true
           if (!pooled.storedModePending || input.signal?.aborted) return
           await this.loadModeOverride(k)
           this.assertLive()
@@ -1546,17 +1558,23 @@ export class AcpServerManager {
         let settled = fresh
         if (typeof input.prompt !== "string" && input.history) {
           if (fresh) {
-            if (pooled.replay) prompt = rebuildPrompt(input.history, input.prompt.reused, this.syncLimits)
+            if (pooled.replay) {
+              prompt = input.prompt.reused
+              const earlier = compareHistory(input.history, UNTOLD).missed
+              missed = earlier.length > 0 && isCommand(prompt, state.commands)
+              if (!missed) prompt = rebuildPrompt(earlier, prompt, this.syncLimits)
+            }
           } else if (isCommand(prompt, state.commands)) {
             // An agent only recognizes a command at the start of the prompt, so what it missed waits a turn.
             missed = Boolean(position?.missed.length)
           } else {
             if (pooled.cursor?.uncertain) {
-              prompt = uncertainPrompt(input.history, pooled.cursor, prompt, this.syncLimits)
+              prompt = uncertainPrompt(input.history, pooled.cursor, prompt)
               attachments = this.unseenPrompt(pooled, input, true).attachments
               settled = true
             }
-            if (position?.missed.length) prompt = catchUpPrompt(position.missed, prompt, this.syncLimits)
+            const lead = pooled.cursor?.id === UNTOLD.id ? rebuildPrompt : catchUpPrompt
+            if (position?.missed.length) prompt = lead(position.missed, prompt, this.syncLimits)
           }
         }
         const instructions = catalog?.instructions
@@ -1570,7 +1588,7 @@ export class AcpServerManager {
         this.observeState(pooled)
         pooled.history = "retained"
         const previousCursor = pooled.cursor
-        const cursor = input.history && advanceCursor(input.history, previousCursor, missed, settled)
+        const cursor = input.history && advanceCursor(input.history, previousCursor ?? (missed ? UNTOLD : undefined), missed, settled)
         if (cursor) this.setCursor(poolKey, pooled, cursor)
         const turnTools = new Map<string, TurnToolRecord>()
         const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
@@ -1777,7 +1795,10 @@ export class AcpServerManager {
     const answer = pooled.client
       .steer(pooled.sessionId, content, this, { timeout: this.steerAnswerMs, signal: wait.signal })
       .catch((error: unknown) => {
-        if (agentRefused(error)) return false
+        if (agentRefused(error)) {
+          if (isUnknownSession(error)) pooled.forgotten = true
+          return false
+        }
         this.log("debug", `no answer from ACP session ${pooled.sessionId} to a steered message: ${errorMessage(error)}`)
         return undefined
       })
@@ -1985,7 +2006,7 @@ export class AcpServerManager {
         throw new Error(`${server} has no mode "${modeId}"; available: ${known.map((mode) => mode.id).join(", ")}`)
       }
       const outdated = this.pooledFor(server, key).filter(
-        (pooled) => clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId,
+        (pooled) => !pooled.forgotten && clientModes(pooled.client, pooled.sessionId)?.currentModeId !== modeId,
       )
       await Promise.all(outdated.map((pooled) => pooled.client.setMode(pooled.sessionId, modeId, this)))
       this.assertLive()
@@ -2373,7 +2394,7 @@ export class AcpServerManager {
     await this.dropReverted(input.server, input.key)
     const prefix = `${input.server}\u0000${input.key}\u0000`
     const pooled = [...this.pools.entries()]
-      .filter(([poolKey, entry]) => poolKey.startsWith(prefix) && !entry.broken)
+      .filter(([poolKey, entry]) => poolKey.startsWith(prefix) && !entry.broken && !entry.forgotten)
       .map(([, entry]) => entry)
       .sort((left, right) => right.lastUsed - left.lastUsed)[0]
     if (!pooled) return { status: "no-session" }

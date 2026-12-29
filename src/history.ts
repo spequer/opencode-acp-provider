@@ -165,9 +165,12 @@ function render(history: readonly HistoryMessage[], limits: SyncLimits) {
   return text.length > limits.chars ? `[...earlier history omitted...]\n\n${text.slice(-limits.chars)}` : text
 }
 
-/** The turn's prompt for a session opened in place of one that held reverted messages. */
-export function rebuildPrompt(history: readonly HistoryMessage[], prompt: string, limits: SyncLimits) {
-  const text = render(history.slice(0, turnStart(history)), limits)
+/** The cursor of a session opened in place of one that held reverted messages: it has yet to be told everything. */
+export const UNTOLD: HistoryCursor = { id: "" }
+
+/** The turn's prompt, led by the conversation `earlier` that a session opened after a revert was not told yet. */
+export function rebuildPrompt(earlier: readonly HistoryMessage[], prompt: string, limits: SyncLimits) {
+  const text = render(earlier, limits)
   return text ? `Conversation so far:\n\n${text}\n\n---\n\n${prompt}` : prompt
 }
 
@@ -185,13 +188,12 @@ function isUncertain(cursor: HistoryCursor, id: string | undefined) {
 }
 
 /** The turn's prompt, led by the messages before it that the session may or may not have. */
-export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string, limits: SyncLimits) {
+export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string) {
   const text = history
     .filter(({ id }) => isUncertain(cursor, id))
     .map(({ message }) => textOf(message))
     .filter((part) => part.trim())
     .join("\n\n")
-    .slice(0, limits.chars)
   if (!text) return prompt
   const note = [
     "<unconfirmed-message>",

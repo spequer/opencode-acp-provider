@@ -4,7 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-test("a reloaded plugin writes on through the log file that is already open", async () => {
+test("a reloaded plugin closes the log file before it opens it again", async () => {
   const file = join(await mkdtemp(join(tmpdir(), "acp-log-")), "p.log")
   const source = fileURLToPath(new URL("../src/debug.ts", import.meta.url))
   const script = `
@@ -15,10 +15,10 @@ test("a reloaded plugin writes on through the log file that is already open", as
     const { handle } = states()[0]
     ;(await load(2)).debugLog("b", "two")
     await states()[0].queue
-    console.log(states().length, states()[0].handle === handle)
+    console.log(states().length, handle.fd, states()[0].handle !== handle)
   `
   const child = Bun.spawn([process.execPath, "-e", script], { env: { ...process.env, OPENCODE_ACP_PROVIDER_LOG: file }, stdout: "pipe" })
-  expect((await new Response(child.stdout).text()).trim()).toBe("1 true")
+  expect((await new Response(child.stdout).text()).trim()).toBe("1 -1 true")
   expect(await readFile(file, "utf8")).toMatch(/ a one\n.* b two\n$/)
 })
 

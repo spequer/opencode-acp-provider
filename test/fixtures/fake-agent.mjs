@@ -114,7 +114,7 @@ function optionsFor(sessionId) {
 
 function handle(message) {
   if (!message || typeof message !== "object") return
-  if (message.method && message.id !== undefined && argument("--rpc-log")) {
+  if (message.method && argument("--rpc-log")) {
     appendFileSync(argument("--rpc-log"), `${JSON.stringify({ method: message.method, params: message.params })}\n`)
   }
   if (!message.method) {
@@ -329,6 +329,9 @@ function handle(message) {
           send({ jsonrpc: "2.0", id: turn.id, result: { stopReason: "end_turn" } })
         }
         return
+      }
+      if (text.includes("forgotten")) {
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32002, message: `unknown session: ${sessionId}` } })
       }
       if (text.includes("refuse")) return send({ jsonrpc: "2.0", id: message.id, result: { outcome: "failed" } })
       send({ jsonrpc: "2.0", id: message.id, result: { outcome: "injected" } })

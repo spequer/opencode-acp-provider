@@ -406,8 +406,8 @@ as still running, and its result under the message. The turn keeps its original 
 messages join it.
 
 The turn is cancelled and the message sent as a new prompt when the agent has no such support, when a permission
-prompt or question is waiting for an answer, or when the message is a slash command, picks another model, or follows a
-revert.
+prompt or question is waiting for an answer, or when the message is a slash command, picks another model or provider,
+or follows a revert. It is also cancelled when OpenCode compacts the conversation before it delivers the message.
 
 ## Switching models and reverting
 
