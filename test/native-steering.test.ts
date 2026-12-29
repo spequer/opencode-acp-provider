@@ -268,7 +268,8 @@ test("a message sent while another is handed over gets a step of its own", async
 
 /** A conversation whose last message, with a file, the agent never confirmed. */
 async function unconfirmed() {
-  const agent = await setup(["--steering"], { steerAnswerMs: 100 })
+  // The note is not history, so a zero history budget must not drop it.
+  const agent = await setup(["--steering"], { steerAnswerMs: 100, syncLimits: { turns: 0, chars: 0 } })
   const history = [user("m1", "steer-me")]
   await released(agent.instance, "steer-me", { history })
   history.push({ id: "a1", message: { role: "assistant", content: [{ type: "text", text: "[called build]" }] } }, user("m2", "no answer", ["b.png"]))

@@ -1552,7 +1552,7 @@ export class AcpServerManager {
             missed = Boolean(position?.missed.length)
           } else {
             if (pooled.cursor?.uncertain) {
-              prompt = uncertainPrompt(input.history, pooled.cursor, prompt, this.syncLimits)
+              prompt = uncertainPrompt(input.history, pooled.cursor, prompt)
               attachments = this.unseenPrompt(pooled, input, true).attachments
               settled = true
             }

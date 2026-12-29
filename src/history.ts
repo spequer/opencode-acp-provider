@@ -185,13 +185,12 @@ function isUncertain(cursor: HistoryCursor, id: string | undefined) {
 }
 
 /** The turn's prompt, led by the messages before it that the session may or may not have. */
-export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string, limits: SyncLimits) {
+export function uncertainPrompt(history: readonly HistoryMessage[], cursor: HistoryCursor, prompt: string) {
   const text = history
     .filter(({ id }) => isUncertain(cursor, id))
     .map(({ message }) => textOf(message))
     .filter((part) => part.trim())
     .join("\n\n")
-    .slice(0, limits.chars)
   if (!text) return prompt
   const note = [
     "<unconfirmed-message>",
