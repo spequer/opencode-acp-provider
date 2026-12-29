@@ -1,6 +1,6 @@
 {
   "name": "opencode-acp-provider-plus",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "OpenCode plugin that runs ACP agents (Claude Code, Codex, Antigravity, Grok, ...) as model providers. Fork of opencode-acp-provider with attachments, usage, session modes, agent detection and more.",
   "type": "module",
   "exports": {
