@@ -21,7 +21,7 @@ import { isCmdCommand } from "./agent-command.ts"
 import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
-import { addForkPoint, parseForkPoints, type ForkPoint } from "./fork-points.ts"
+import { addForkPoint, followStep, forkPoint, parseForkPoints, stillAnswered, type AgentStep, type ForkPoint } from "./fork-points.ts"
 import { textOf } from "./prompt.ts"
 import { runSetup } from "./setup.ts"
 import { promptBlocks, supportsEmbeddedPdf, type AcpAttachment, type PromptCapabilities } from "./attachments.ts"
@@ -283,8 +283,8 @@ interface PooledSession {
   history: "fresh" | "retained"
   /** How much of the OpenCode conversation the session has seen; undefined when that is not known. */
   cursor?: HistoryCursor
-  /** The step of the agent's newest message, when it names its steps. */
-  step?: string
+  /** The agent's newest message of the turn, when it names its steps. */
+  step?: AgentStep
   /** Where the conversation can be picked up again after a revert, oldest first. */
   forkPoints: ForkPoint[]
   /** The session replaced one that held reverted messages, so its first prompt replays the conversation. */
@@ -656,7 +656,9 @@ export class AcpServerManager {
   private addForkPoint(poolKey: string, pooled: PooledSession) {
     const { cursor, step, sessionId } = pooled
     if (!cursor?.replied || cursor.uncertain || !step || !pooled.client.canForkAt) return
-    pooled.forkPoints = addForkPoint(pooled.forkPoints, { sessionId, messageId: step, cursor })
+    const point = forkPoint(sessionId, step, cursor)
+    if (!point) return
+    pooled.forkPoints = addForkPoint(pooled.forkPoints, point)
     if (!this.sessions) return
     const value = JSON.stringify(pooled.forkPoints)
     const storeKey = this.storeKey(poolKey, pooled.mcpScope)
@@ -679,11 +681,11 @@ export class AcpServerManager {
   private async findForkPoint(pooled: PooledSession, history: readonly HistoryMessage[]) {
     // What a session may or may not have seen has to be told again with a note, which a replay does.
     if (!pooled.client.canForkAt || pooled.doubted || pooled.cursor?.uncertain) return undefined
-    for (let point = pooled.forkPoints.at(-1); point; point = pooled.forkPoints.at(-1)) {
+    for (const point of [...pooled.forkPoints].reverse()) {
+      if (!stillAnswered(point, history)) continue
       const position = await this.followHistory(pooled, point.cursor, history)
       if (position.compacted) return undefined
       if (!position.reverted) return { point, position }
-      pooled.forkPoints = pooled.forkPoints.slice(0, -1)
     }
     return undefined
   }
@@ -949,7 +951,14 @@ export class AcpServerManager {
     callbacks: ReturnType<AcpServerManager["sessionCallbacks"]>,
     point?: ForkPoint,
   ) {
-    const forked = point && (await this.forkSession(state, pooled, selection, point, lease, callbacks))
+    let choiceKnown = false
+    const prepare = async (sessionId: string, effort = selection.effort) => {
+      // The catalog may first appear here, and the mode command is listed only once it is known.
+      this.recordModes(state, pooled.client, sessionId)
+      choiceKnown = await this.applySessionMode(pooled.server, pooled.key, pooled.client, sessionId, state.config.mode)
+      await this.applyEffort(state, pooled.client, sessionId, selection.model, effort)
+    }
+    const forked = point && (await this.forkSession(state, pooled, selection, point, lease, callbacks, prepare))
     const session = forked ? { sessionId: forked } : await pooled.client
       .newSession(pooled.cwd, {
         model: selection.model,
@@ -971,14 +980,8 @@ export class AcpServerManager {
       lease?.release()
       throw new Error("ACP server manager is stopped")
     }
-    // The catalog may first appear here, and the mode command is listed only once it is known.
-    this.recordModes(state, pooled.client, session.sessionId)
-    let choiceKnown: boolean
     try {
-      choiceKnown = await this.applySessionMode(pooled.server, pooled.key, pooled.client, session.sessionId, state.config.mode)
-      // A fork keeps the effort of its source, so the default has to be asked for.
-      const effort = selection.effort ?? (forked ? this.effortsFor(state, selection.model).defaultValue : undefined)
-      await this.applyEffort(state, pooled.client, session.sessionId, selection.model, effort)
+      if (!forked) await prepare(session.sessionId)
     } catch (error) {
       lease?.release()
       await pooled.client.closeSession(session.sessionId, this).catch(() => {})
@@ -1002,7 +1005,12 @@ export class AcpServerManager {
     pooled.doubted = pooled.cursor?.uncertain ?? pooled.doubted
     pooled.cursor = undefined
     pooled.selection = selection
-    pooled.mcpScope = catalog?.scope
+    if (pooled.mcpScope !== catalog?.scope) {
+      pooled.mcpScope = catalog?.scope
+      // What the agent did with other tools stays with them.
+      await this.cursorWrites
+      pooled.forkPoints = await this.loadForkPoints(this.storeKey(poolKey, pooled.mcpScope))
+    }
     // The fresh session has its own context and mode; the old session's usage no longer applies.
     this.contextUsage.delete(modeKey(pooled.server, pooled.key))
     this.onSessionState?.(pooled.server, pooled.key)
@@ -1035,6 +1043,7 @@ export class AcpServerManager {
     point: ForkPoint,
     lease: McpLease | undefined,
     callbacks: ReturnType<AcpServerManager["sessionCallbacks"]>,
+    prepare: (sessionId: string, effort?: string) => Promise<void>,
   ) {
     const { client } = pooled
     let sessionId: string | undefined
@@ -1049,6 +1058,8 @@ export class AcpServerManager {
         ...callbacks,
       })
       if (selection.model) await client.setModel(sessionId, selection.model, state.modelConfigID)
+      // A fork keeps the effort of its source, so the default has to be asked for.
+      await prepare(sessionId, selection.effort ?? this.effortsFor(state, selection.model).defaultValue)
       this.log("debug", `forked ACP session ${point.sessionId} at ${point.messageId} as ${sessionId}`)
       return sessionId
     } catch (error) {
@@ -1419,6 +1430,7 @@ export class AcpServerManager {
             })
             if (seen) this.setCursor(poolKey, existing, result.stopReason === "cancelled" ? seen : { ...seen, replied: true })
             if (seen && result.stopReason === "end_turn") this.addForkPoint(poolKey, existing)
+            existing.step = undefined
             return result
           } finally {
             existing.active = Math.max(0, existing.active - 1)
@@ -1832,6 +1844,8 @@ export class AcpServerManager {
       return released ? { ...step.result, released } : step.result
     } finally {
       if (!released && pooled.live === live) pooled.live = undefined
+      // A continuation that says nothing must not take this turn's step for its own.
+      if (!released) pooled.step = undefined
     }
   }
 
@@ -2195,7 +2209,7 @@ export class AcpServerManager {
 
   /** Record what an update changes in `sessionState`, and report a change. Without an update, a turn started or ended. */
   private observeState(pooled: PooledSession, update?: SessionUpdate) {
-    if (typeof update?.messageId === "string" && update.messageId) pooled.step = update.messageId
+    if (update) pooled.step = followStep(pooled.step, update)
     if (update?.sessionUpdate === "usage_update") {
       const used = typeof update.used === "number" ? update.used : undefined
       if (used === undefined) return

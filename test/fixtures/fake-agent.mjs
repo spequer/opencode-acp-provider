@@ -259,6 +259,9 @@ function handle(message) {
     }
     case "session/set_config_option": {
       const sessionId = message.params?.sessionId
+      if (process.argv.includes("--refuse-fork-options") && Number(sessionId.slice("sess-".length)) > 100) {
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "not on a fork" } })
+      }
       const modelOption = argument("--model-option-id") ?? "model"
       if (
         (process.argv.includes("--no-live-switch") && sessionPrompts.has(sessionId)) ||
