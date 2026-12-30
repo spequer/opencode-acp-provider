@@ -53,6 +53,9 @@ test("refuses to leave out part of the new message", () => {
   expect(() => splitPrompt(prompt, LIMIT, latest)).toThrow("too long")
   const fits = `first requirement ${"y".repeat(2 * LIMIT)}`
   expect(splitPrompt(replay(400, fits), LIMIT, fits).join("")).toContain("first requirement")
+  // Its start shares the oldest part with the history that is left out.
+  const barely = `first requirement ${"y".repeat(3 * LIMIT)}`
+  expect(splitPrompt(replay(400, barely), LIMIT, barely)[0]).toContain("first requirement")
 })
 
 test("keeps a new message whole after a history message larger than a part", () => {
@@ -74,7 +77,7 @@ async function removeDir(dir: string) {
   }
 }
 
-async function setup(entries = new Map<string, string>()) {
+async function setup(entries = new Map<string, string>(), delay = 0) {
   const dir = await mkdtemp(join(tmpdir(), "acp-parts-"))
   cleanups.push(() => removeDir(dir))
   const log = join(dir, "rpc.log")
@@ -84,7 +87,10 @@ async function setup(entries = new Map<string, string>()) {
     sessions: {
       get: async (key) => entries.get(key),
       set: async (key, value) => void entries.set(key, value),
-      delete: async (key) => void entries.delete(key),
+      delete: async (key) => {
+        await Bun.sleep(delay)
+        entries.delete(key)
+      },
     },
   })
   cleanups.push(() => instance.stop())
@@ -93,11 +99,11 @@ async function setup(entries = new Map<string, string>()) {
     (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line))
       .filter(({ method }) => method === "session/prompt")
       .map(({ params }) => ({ session: params.sessionId as string, text: params.prompt[0].text as string }))
-  const run = (id: string, text: string, options: { signal?: AbortSignal; onUpdate?: (update: any) => void } = {}) =>
+  const run = (id: string | undefined, text: string, options: { signal?: AbortSignal; onUpdate?: (update: any) => void } = {}) =>
     instance.run({
       server: "fake", key: "ses_parts", sessionKey: "ses_parts", ...options,
       prompt: { fresh: text, reused: text },
-      history: toHistory([{ id, role: "user", content: text }]),
+      history: id === undefined ? undefined : toHistory([{ id, role: "user", content: text }]),
     })
   return { run, prompts }
 }
@@ -148,6 +154,36 @@ test("a restart while the agent is still reading does not go back to the half to
   expect(linked()).toBe(true)
 })
 
+for (const id of ["u2", undefined]) {
+  test(`unlinks the session before the first part is sent, ${id ? "with" : "without"} a history`, async () => {
+    const entries = new Map<string, string>()
+    const { run, prompts } = await setup(entries, 100)
+    await run(id && "u1", "hello")
+    const linked = () => [...entries.values()].some((value) => value.startsWith("sess-"))
+    const stop = new AbortController()
+    const turn = run(id, `hang ${"x".repeat(170_000)}\n\n---\n\n${"y".repeat(100_000)}`, { signal: stop.signal })
+    while ((await prompts()).length < 2) {
+      await Bun.sleep(5)
+    }
+    expect(linked()).toBe(false)
+    stop.abort()
+    await turn
+    await run(id && "u3", `${"x".repeat(200_000)}\n\n---\n\nnext`)
+    await Bun.sleep(150)
+    expect(linked()).toBe(true)
+  })
+}
+
+test("a last part that failed does not leave the others behind", async () => {
+  const { run, prompts } = await setup()
+  await run("u1", "hello")
+  const failed = await run("u2", `${"x".repeat(200_000)}\n\n---\n\nplease fail`).catch((error: Error) => error.message)
+  expect(failed).toContain("scripted failure")
+  await run("u3", "next")
+  const sent = await prompts()
+  expect(sent.at(-1)!.session).not.toBe(sent[1]!.session)
+})
+
 async function client(options: { promptTimeoutMs?: number } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "acp-parts-"))
   cleanups.push(() => removeDir(dir))
@@ -190,8 +226,10 @@ test("a cancel the agent did not notice still ends the prompt between parts", as
   const { acp, dir, methods } = await client()
   const { sessionId } = await acp.newSession(dir)
   const reading: boolean[] = []
-  const turn = acp.prompt(sessionId, "x".repeat(500_000), { onReading: (now) => void reading.push(now) })
-  acp.cancelTurn(sessionId)
+  const turn = acp.prompt(sessionId, "x".repeat(500_000), {
+    onReading: (now) => void reading.push(now),
+    onUpdate: () => acp.cancelTurn(sessionId),
+  })
   expect((await turn).stopReason).toBe("cancelled")
   expect(reading).toEqual([true])
   expect((await methods()).filter((method) => method === "session/prompt")).toHaveLength(1)

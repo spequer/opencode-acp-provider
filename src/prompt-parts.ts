@@ -29,13 +29,14 @@ export function splitPrompt(text: string, limit: number, newest = ""): string[] 
     pieces.unshift(bytes.toString("utf8", start, end))
     end = start
   }
-  if (end > room && newest) {
-    const at = text.lastIndexOf(newest)
-    if (at >= 0 && Buffer.byteLength(text.slice(0, at)) < end) {
+  if (end > room) {
+    const { piece, from } = oldest(bytes.subarray(0, end), room)
+    const at = newest ? text.lastIndexOf(newest) : -1
+    if (at >= 0 && Buffer.byteLength(text.slice(0, at)) < from) {
       throw new Error(`This message is too long for the agent, which takes about ${Math.floor((room * MAX_PARTS) / 1000)} KB at most. Shorten it or attach it as a file.`)
     }
-  }
-  pieces.unshift(end > room ? oldest(bytes.subarray(0, end), room) : bytes.toString("utf8", 0, end))
+    pieces.unshift(piece)
+  } else pieces.unshift(bytes.toString("utf8", 0, end))
   return pieces.map((piece, i) => (i < pieces.length - 1 ? lead(piece, i + 1, pieces.length) : last(piece, pieces.length)))
 }
 
@@ -53,7 +54,7 @@ function wholeCharacter(bytes: Buffer, at: number) {
   return at
 }
 
-/** The end of the oldest piece, still led by the instructions that came before the history. */
+/** What is kept of the oldest piece, still led by the instructions before the history, and where the rest starts. */
 function oldest(bytes: Buffer, room: number) {
   const starts = HISTORY_STARTS.flatMap((start) => {
     const at = bytes.indexOf(start)
@@ -62,7 +63,8 @@ function oldest(bytes: Buffer, room: number) {
   const head = starts.length ? Math.min(...starts) : 0
   const kept = head <= room / 2 ? bytes.toString("utf8", 0, head) : ""
   const space = room - Buffer.byteLength(kept) - Buffer.byteLength(OMITTED)
-  return `${kept}${OMITTED}${bytes.toString("utf8", cut(bytes, bytes.length - space, bytes.length, false))}`
+  const from = cut(bytes, bytes.length - space, bytes.length, false)
+  return { piece: `${kept}${OMITTED}${bytes.toString("utf8", from)}`, from }
 }
 
 function lead(piece: string, number: number, of: number) {

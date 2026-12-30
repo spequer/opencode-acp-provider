@@ -54,7 +54,7 @@ interface AttachOptions {
 interface PartsHandlers {
   /** The user's new message, which a prompt too long for all its parts must not lose. */
   newest?: string
-  onReading?: (reading: boolean) => void
+  onReading?: (reading: boolean) => void | Promise<void>
 }
 
 export interface SessionUpdate {
@@ -1199,7 +1199,7 @@ export class AcpClient {
 
   /**
    * Send a prompt turn and stream `session/update` notifications. A prompt above the agent's size limit goes out in
-   * parts, all but the last of which the agent only reads. `onReading` is told `true` before the first of those and
+   * parts, all but the last of which the agent only reads. `onReading` is told `true`, and awaited, before the first and
    * `false` once the last part is written; a turn that ends in between leaves the session half told.
    */
   async prompt(sessionId: string, prompt: string | ContentBlock[], handlers: PromptHandlers & PartsHandlers = {}): Promise<PromptResult> {
@@ -1238,20 +1238,22 @@ export class AcpClient {
     const limits = () => ({ timeout: timeout > 0 ? Math.max(1, deadline - Date.now()) : timeout })
     const reading = { cancelled: false }
     session.reading = reading
-    handlers.onReading?.(true)
+    const prepared = handlers.onReading?.(true)
     const onUpdate = (update: SessionUpdate) => {
       // The agent's "OK" is not part of its answer.
       if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") handlers.onUpdate?.(update)
     }
     try {
+      await prepared
       for (const part of leading) {
+        if (reading.cancelled) return { stopReason: "cancelled", text: "" }
         const result = await this.promptOnce(sessionId, [{ type: "text", text: part }], { ...handlers, onUpdate }, limits())
         // The agent may finish a part just before the cancel reaches it.
         if (result.stopReason === "cancelled" || reading.cancelled || handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
         if (result.stopReason !== "end_turn") throw new AcpError(`The agent stopped while reading a long prompt: ${result.stopReason}`)
       }
       session.reading = undefined
-      return await this.promptOnce(sessionId, last, handlers, { ...limits(), onSent: () => handlers.onReading?.(false) })
+      return await this.promptOnce(sessionId, last, handlers, { ...limits(), onSent: () => void handlers.onReading?.(false) })
     } finally {
       if (session.reading === reading) {
         session.reading = undefined

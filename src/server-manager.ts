@@ -1727,6 +1727,7 @@ export class AcpServerManager {
         const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
         pooled.live = live
         let reading = false
+        let inParts = false
         const newest = input.history?.at(-1)?.message
         // Held for the agent's turn, which can outlast this step.
         pooled.pending += 1
@@ -1742,11 +1743,15 @@ export class AcpServerManager {
             newest: newest?.role === "user" ? textOf(newest) : undefined,
             onReading: (now) => {
               reading = now
-              if (!cursor) return
-              if (!now) return this.setCursor(poolKey, pooled, cursor, true)
-              // A restart before the last part must not go back to a session that knows only half.
-              this.setCursor(poolKey, pooled, previousCursor)
-              this.unlinkSession(poolKey, pooled)
+              if (now) {
+                // A restart before the last part must not go back to a session that knows only half.
+                inParts = true
+                if (cursor) this.setCursor(poolKey, pooled, previousCursor)
+                this.unlinkSession(poolKey, pooled)
+                return this.cursorWrites.then(() => {})
+              }
+              if (cursor) this.setCursor(poolKey, pooled, cursor, true)
+              else void this.rememberSession(this.storeKey(poolKey, pooled.mcpScope), pooled.sessionId)
             },
           })
           .then((result) => {
@@ -1761,6 +1766,8 @@ export class AcpServerManager {
             this.forgetHandedOver(pooled, live)
             // The agent may not have kept a prompt it failed on, so the next turn tells it again.
             const cancelled = isAcpError(error) && error.code === ACP_REQUEST_CANCELLED
+            // The last part may not have reached the agent, which then has only the others.
+            if (inParts && !cancelled) reading = true
             // Between steps no request is left to fail, so nothing else would stop an agent that is still working.
             if (!cancelled && live.turn.released) {
               if (isUnknownSession(error)) this.forgetPooled(poolKey, pooled)
