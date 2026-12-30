@@ -623,8 +623,7 @@ export class AcpServerManager {
   }
 
   /** Without a cursor the session is unlinked too: it never took its first prompt, so it is not worth resuming. */
-  private setCursor(poolKey: string, pooled: PooledSession, cursor: HistoryCursor | undefined) {
-    const relink = !pooled.cursor
+  private setCursor(poolKey: string, pooled: PooledSession, cursor: HistoryCursor | undefined, relink = !pooled.cursor) {
     pooled.cursor = cursor
     if (!this.sessions) return
     const value = JSON.stringify({ sessionId: pooled.sessionId, ...cursor })
@@ -1632,7 +1631,8 @@ export class AcpServerManager {
         const turnTools = new Map<string, TurnToolRecord>()
         const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
         pooled.live = live
-        let incomplete = false
+        let reading = false
+        const newest = input.history?.at(-1)?.message
         // Held for the agent's turn, which can outlast this step.
         pooled.pending += 1
         const turn = pooled.client
@@ -1644,11 +1644,20 @@ export class AcpServerManager {
             },
             signal: live.turn.signal,
             requestPermission: onPermission && ((request) => whileAsking(live, () => onPermission(request))),
-            onIncomplete: () => void (incomplete = true),
+            newest: newest?.role === "user" ? textOf(newest) : undefined,
+            onReading: (now) => {
+              reading = now
+              if (!cursor) return
+              if (!now) return this.setCursor(poolKey, pooled, cursor, true)
+              // A restart before the last part must not go back to a session that knows only half.
+              this.setCursor(poolKey, pooled, previousCursor)
+              this.unlinkSession(poolKey, pooled)
+            },
           })
           .then((result) => {
             this.recordUnfinishedTools(pooled, turnTools, result.stopReason)
             if (result.stopReason === "cancelled") this.forgetHandedOver(pooled, live)
+            if (reading) return result
             pooled.replay = false
             pooled.doubted = undefined
             return result
@@ -1670,7 +1679,7 @@ export class AcpServerManager {
           })
           .finally(() => {
             // Half a conversation is worse than none, so the next prompt tells it to a new session.
-            if (incomplete) this.forgetPooled(poolKey, pooled)
+            if (reading) this.forgetPooled(poolKey, pooled)
             pooled.active = Math.max(0, pooled.active - 1)
             pooled.pending = Math.max(0, pooled.pending - 1)
             this.observeState(pooled)
@@ -1882,6 +1891,10 @@ export class AcpServerManager {
   /** The agent lost the session: replace it on the next prompt, also when that comes after an eviction or restart. */
   private forgetPooled(poolKey: string, pooled: PooledSession) {
     pooled.forgotten = true
+    this.unlinkSession(poolKey, pooled)
+  }
+
+  private unlinkSession(poolKey: string, pooled: PooledSession) {
     const storeKey = this.storeKey(poolKey, pooled.mcpScope)
     this.cursorWrites = this.cursorWrites.then(() => this.forgetSession(storeKey))
   }

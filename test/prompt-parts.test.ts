@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test"
-import { mkdtemp, readFile, rm } from "node:fs/promises"
+import { access, mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { AcpClient } from "../src/acp-client.ts"
 import { toHistory } from "../src/history.ts"
 import { promptByteLimit, splitPrompt } from "../src/prompt-parts.ts"
 import { AcpServerManager } from "../src/server-manager.ts"
@@ -46,6 +47,14 @@ test("leaves out the oldest history beyond the most parts, not the instructions 
   expect(parts.at(-1)).toEndWith("the new request")
 })
 
+test("refuses to leave out part of the new message", () => {
+  const latest = `first requirement ${"y".repeat(5 * LIMIT)}`
+  const prompt = `Conversation so far:\n\n${messages(10)}\n\n---\n\n${latest}`
+  expect(() => splitPrompt(prompt, LIMIT, latest)).toThrow("too long")
+  const fits = `first requirement ${"y".repeat(2 * LIMIT)}`
+  expect(splitPrompt(replay(400, fits), LIMIT, fits).join("")).toContain("first requirement")
+})
+
 test("keeps a new message whole after a history message larger than a part", () => {
   const latest = `start ${"y".repeat(2_000)} end`
   const parts = splitPrompt(`Conversation so far:\n\nUser: ${"字".repeat(3_000)}\n\n---\n\n${latest}`, LIMIT)
@@ -65,13 +74,18 @@ async function removeDir(dir: string) {
   }
 }
 
-async function setup() {
+async function setup(entries = new Map<string, string>()) {
   const dir = await mkdtemp(join(tmpdir(), "acp-parts-"))
   cleanups.push(() => removeDir(dir))
   const log = join(dir, "rpc.log")
   const instance = new AcpServerManager({
     servers: [{ id: "fake", command: [process.execPath, agent, "--agent-name", "Antigravity ACP Server", "--rpc-log", log] }],
     defaultCwd: dir,
+    sessions: {
+      get: async (key) => entries.get(key),
+      set: async (key, value) => void entries.set(key, value),
+      delete: async (key) => void entries.delete(key),
+    },
   })
   cleanups.push(() => instance.stop())
   await instance.initialize()
@@ -113,4 +127,99 @@ test("a stop while the agent is still reading replaces the session", async () =>
   const sent = await prompts()
   expect(sent).toHaveLength(2)
   expect(sent[1]!.session).not.toBe(sent[0]!.session)
+})
+
+test("a restart while the agent is still reading does not go back to the half told session", async () => {
+  const entries = new Map<string, string>()
+  const { run, prompts } = await setup(entries)
+  await run("u1", "hello")
+  const linked = () => [...entries.values()].some((value) => value.startsWith("sess-"))
+  expect(linked()).toBe(true)
+
+  const stop = new AbortController()
+  const turn = run("u2", `hang ${"x".repeat(170_000)}\n\n---\n\n${"y".repeat(100_000)}`, { signal: stop.signal })
+  while ((await prompts()).length < 2) await Bun.sleep(10)
+  expect(linked()).toBe(false)
+  stop.abort()
+  await turn
+
+  await run("u3", `${"x".repeat(200_000)}\n\n---\n\nnext`)
+  await Bun.sleep(20)
+  expect(linked()).toBe(true)
+})
+
+async function client(options: { promptTimeoutMs?: number } = {}) {
+  const dir = await mkdtemp(join(tmpdir(), "acp-parts-"))
+  cleanups.push(() => removeDir(dir))
+  const log = join(dir, "rpc.log")
+  const acp = new AcpClient({
+    command: process.execPath,
+    args: [agent, "--agent-name", "Antigravity ACP Server", "--rpc-log", log, "--sessions-file", join(dir, "sessions.json")],
+    cwd: dir,
+    autoApprove: true,
+    elicitation: true,
+    ...options,
+  })
+  cleanups.push(() => acp.stop())
+  const methods = async () =>
+    (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line).method as string)
+  return { acp, dir, methods }
+}
+
+test("grants nothing the agent asks for while it is still reading", async () => {
+  const { acp, dir } = await client()
+  let asked = 0
+  const { sessionId } = await acp.newSession(dir, {
+    requestElicitation: async () => {
+      asked += 1
+      return { action: "decline" }
+    },
+  })
+  for (const request of ["write files", "elicit", "permission"]) {
+    const result = await acp.prompt(sessionId, `${request} ${"x".repeat(170_000)}\n\n---\n\n${"y".repeat(100_000)}`)
+    expect(result.stopReason).toBe("end_turn")
+  }
+  expect(asked).toBe(0)
+  expect(await access(join(dir, "inside.txt")).then(() => true, () => false)).toBe(false)
+
+  await acp.prompt(sessionId, "write files")
+  await access(join(dir, "inside.txt"))
+})
+
+test("a cancel the agent did not notice still ends the prompt between parts", async () => {
+  const { acp, dir, methods } = await client()
+  const { sessionId } = await acp.newSession(dir)
+  const reading: boolean[] = []
+  const turn = acp.prompt(sessionId, "x".repeat(500_000), { onReading: (now) => void reading.push(now) })
+  acp.cancelTurn(sessionId)
+  expect((await turn).stopReason).toBe("cancelled")
+  expect(reading).toEqual([true])
+  expect((await methods()).filter((method) => method === "session/prompt")).toHaveLength(1)
+})
+
+test("a new owner waits for all the parts", async () => {
+  const { acp, dir, methods } = await client()
+  const { sessionId } = await acp.newSession(dir, { owner: client })
+  const turn = acp.prompt(sessionId, "x".repeat(500_000), { owner: client })
+  const restored = acp.restoreSession(sessionId, { cwd: dir, owner: setup })
+  expect((await turn).stopReason).toBe("end_turn")
+  expect(await restored).toBe("resumed")
+  const called = await methods()
+  expect(called.filter((method) => method === "session/prompt")).toHaveLength(3)
+  expect(called.indexOf("session/resume")).toBeGreaterThan(called.lastIndexOf("session/prompt"))
+})
+
+test("the parts share one timeout", async () => {
+  const { acp, dir } = await client({ promptTimeoutMs: 400 })
+  const { sessionId } = await acp.newSession(dir)
+  const startedAt = Date.now()
+  const slow = acp.prompt(sessionId, "x".repeat(200_000) + " hang", {
+    onUpdate: () => {
+      // Uses up most of the time in the first part.
+      const until = startedAt + 300
+      while (Date.now() < until);
+    },
+  })
+  await expect(slow).rejects.toMatchObject({ code: -32001 })
+  expect(Date.now() - startedAt).toBeLessThan(650)
 })

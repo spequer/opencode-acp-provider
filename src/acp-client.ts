@@ -30,6 +30,12 @@ interface PromptHandlers {
   requestPermission?: PermissionHandler
 }
 
+interface PartsHandlers {
+  /** The user's new message, which a prompt too long for all its parts must not lose. */
+  newest?: string
+  onReading?: (reading: boolean) => void
+}
+
 export interface SessionUpdate {
   sessionUpdate: string
   content?: { type?: string; text?: string }
@@ -309,8 +315,8 @@ interface SessionState {
   onUpdate?: (update: SessionUpdate) => void
   onUnsolicitedUpdate?: (update: SessionUpdate) => void
   requestPermission?: PermissionHandler
-  /** The agent is only reading the first parts of a long prompt, so it has nothing to ask for yet. */
-  reading?: boolean
+  /** Set while the agent only reads the first parts of a long prompt, when nothing it asks for is granted. */
+  reading?: { cancelled: boolean }
   defaultRequestPermission?: PermissionHandler
   onPermissionChange?: (delta: 1 | -1) => void
   requestElicitation?: ElicitationHandler
@@ -326,6 +332,8 @@ interface SessionState {
 interface RequestOptions {
   timeout?: number
   signal?: AbortSignal
+  /** Runs once the request is written to the agent. */
+  onSent?: () => void
   /** Runs when the signal aborts, e.g. to send `session/cancel`. */
   onAbort?: () => void
   /** How long to wait for a reply after abort before rejecting. Defaults to 5s. */
@@ -729,6 +737,7 @@ export class AcpClient {
       }
 
       if (method === "fs/write_text_file") {
+        if (this.sessions.get(message.params?.sessionId)?.reading) throw new AcpError("Read the whole prompt before writing files")
         await this.writeTextFile(message.params ?? {})
         this.reply(message.id!, {}, undefined, undefined, child)
         return
@@ -746,7 +755,7 @@ export class AcpClient {
   private async answerElicitation(params: AcpElicitationRequest): Promise<AcpElicitationResponse> {
     const session = typeof params.sessionId === "string" ? this.sessions.get(params.sessionId) : undefined
     const handler = session?.requestElicitation
-    if (!session || !handler) {
+    if (!session || !handler || session.reading) {
       this.log("debug", `declining ACP elicitation without a handler: ${params.message ?? ""}`)
       return { action: "decline" }
     }
@@ -868,6 +877,7 @@ export class AcpClient {
 
       try {
         this.write({ jsonrpc: "2.0", id, method, params })
+        options.onSent?.()
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)))
       }
@@ -1167,45 +1177,67 @@ export class AcpClient {
     return modes ? { ...modes, availableModes: [...modes.availableModes] } : undefined
   }
 
-  /** Send a prompt turn and stream `session/update` notifications. */
   /**
-   * Run a turn. A prompt above the agent's size limit goes out in parts, all but the last of which the agent only
-   * reads. `onIncomplete` reports a prompt that ended before its last part, which leaves the session half told.
+   * Send a prompt turn and stream `session/update` notifications. A prompt above the agent's size limit goes out in
+   * parts, all but the last of which the agent only reads. `onReading` is told `true` before the first of those and
+   * `false` once the last part is written; a turn that ends in between leaves the session half told.
    */
-  async prompt(
-    sessionId: string,
-    prompt: string | ContentBlock[],
-    handlers: PromptHandlers & { onIncomplete?: () => void } = {},
-  ): Promise<PromptResult> {
+  async prompt(sessionId: string, prompt: string | ContentBlock[], handlers: PromptHandlers & PartsHandlers = {}): Promise<PromptResult> {
     const limit = promptByteLimit(this.agentName)
     const blocks: ContentBlock[] = typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt
     const at = blocks.findIndex((block) => block.type === "text")
     const text = blocks[at]
-    const parts = limit && text?.type === "text" ? splitPrompt(text.text, limit) : []
-    if (parts.length < 2) return this.promptOnce(sessionId, blocks, handlers)
+    const parts = limit && text?.type === "text" ? splitPrompt(text.text, limit, handlers.newest) : []
+    const session = this.sessions.get(sessionId)
+    if (parts.length < 2 || !session || !this.matchesOwner(session, handlers.owner) || handlers.signal?.aborted) {
+      return this.promptOnce(sessionId, blocks, handlers)
+    }
 
     this.log("debug", `sending a long prompt to ACP session ${sessionId} in ${parts.length} parts`)
-    const session = this.sessions.get(sessionId)
-    let complete = false
+    const last = blocks.map((block, i) => (i === at ? { type: "text" as const, text: parts.at(-1)! } : block))
+    const run = this.promptInParts(sessionId, session, parts.slice(0, -1), last, handlers)
+    // A new owner has to wait for all the parts, not for the one being read.
+    const turn = run.catch(() => {})
+    if (session.reading) session.turn = turn
     try {
-      for (const part of parts.slice(0, -1)) {
-        if (session) session.reading = true
-        const result = await this.promptOnce(sessionId, [{ type: "text", text: part }], {
-          ...handlers,
-          onUpdate: (update) => {
-            // The agent's "OK" is not part of its answer.
-            if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") handlers.onUpdate?.(update)
-          },
-        })
-        if (result.stopReason === "cancelled" || handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
+      return await run
+    } finally {
+      if (session.turn === turn) session.turn = undefined
+    }
+  }
+
+  private async promptInParts(
+    sessionId: string,
+    session: SessionState,
+    leading: string[],
+    last: ContentBlock[],
+    handlers: PromptHandlers & PartsHandlers,
+  ): Promise<PromptResult> {
+    const timeout = this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
+    const deadline = Date.now() + timeout
+    const limits = () => ({ timeout: timeout > 0 ? Math.max(1, deadline - Date.now()) : timeout })
+    const reading = { cancelled: false }
+    session.reading = reading
+    handlers.onReading?.(true)
+    const onUpdate = (update: SessionUpdate) => {
+      // The agent's "OK" is not part of its answer.
+      if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") handlers.onUpdate?.(update)
+    }
+    try {
+      for (const part of leading) {
+        const result = await this.promptOnce(sessionId, [{ type: "text", text: part }], { ...handlers, onUpdate }, limits())
+        // The agent may finish a part just before the cancel reaches it.
+        if (result.stopReason === "cancelled" || reading.cancelled || handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
         if (result.stopReason !== "end_turn") throw new AcpError(`The agent stopped while reading a long prompt: ${result.stopReason}`)
       }
-      complete = true
-      if (session) session.reading = false
-      return await this.promptOnce(sessionId, blocks.map((block, i) => (i === at ? { type: "text", text: parts.at(-1)! } : block)), handlers)
+      session.reading = undefined
+      return await this.promptOnce(sessionId, last, handlers, { ...limits(), onSent: () => handlers.onReading?.(false) })
     } finally {
-      if (session) session.reading = false
-      if (!complete) handlers.onIncomplete?.()
+      if (session.reading === reading) {
+        session.reading = undefined
+        session.onUpdate = undefined
+        session.requestPermission = undefined
+      }
     }
   }
 
@@ -1213,6 +1245,7 @@ export class AcpClient {
     sessionId: string,
     blocks: ContentBlock[],
     handlers: PromptHandlers,
+    limits: Pick<RequestOptions, "timeout" | "onSent"> = {},
   ): Promise<PromptResult> {
     if (handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
     const session = this.sessions.get(sessionId)
@@ -1234,12 +1267,12 @@ export class AcpClient {
     }
     session.onUpdate = onUpdate
 
-    const promptTimeout = this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
     const request = this.request(
       "session/prompt",
       { sessionId, prompt: blocks },
       {
-        timeout: promptTimeout,
+        timeout: this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
+        ...limits,
         signal: handlers.signal,
         onAbort: () => this.cancelTurn(sessionId, handlers.owner),
       },
@@ -1247,7 +1280,7 @@ export class AcpClient {
     // A new owner waits on this turn to know the session is free; it must never
     // reject, or a taken-over turn would surface as an unhandled rejection.
     const turn = request.catch(() => {})
-    session.turn = turn
+    if (!session.reading) session.turn = turn
     try {
       const result = await request
       if (result?.usage || result?._meta?.usage) {
@@ -1263,7 +1296,8 @@ export class AcpClient {
       this.abortElicitations(session, turn)
       if (session.turn === turn) session.turn = undefined
       const current = this.sessions.get(sessionId)
-      if (current?.onUpdate === onUpdate) {
+      // Between parts, a late update still belongs to this turn.
+      if (current?.onUpdate === onUpdate && !session.reading) {
         current.onUpdate = undefined
         current.requestPermission = undefined
       }
@@ -1305,6 +1339,7 @@ export class AcpClient {
   cancelTurn(sessionId: string, owner?: object) {
     const session = this.sessions.get(sessionId)
     if (!this.matchesOwner(session, owner)) return
+    if (session?.reading) session.reading.cancelled = true
     this.abortElicitations(session)
     try {
       this.notify("session/cancel", { sessionId })
