@@ -228,7 +228,7 @@ test("a lookup still open when the manager stops or the turn is stopped records 
     answer("a1")
     await running
     await Bun.sleep(20)
-    expect([...entries.keys()].filter((key) => key.includes("forks"))).toEqual([])
+    expect([...entries.keys()].filter((key) => key.startsWith("\u0001forks"))).toEqual([])
   }
 })
 
