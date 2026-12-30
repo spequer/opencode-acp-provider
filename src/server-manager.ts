@@ -319,6 +319,8 @@ interface PooledSession {
     asking: number
     /** Tools that were running when a step was released, tracked as background tools from then on. */
     handedOver: Set<string>
+    /** The newest reply to the message being answered that was stored before this turn. */
+    replyBefore: Promise<string | null | undefined>
   }
   /** Autonomous post-turn continuation currently streaming for this session, if any. */
   activeUnsolicited?: UnsolicitedTurn
@@ -652,15 +654,24 @@ export class AcpServerManager {
     if (pooled.cursor === cursor) this.setCursor(poolKey, pooled, { ...cursor, replied: true })
   }
 
+  private async storedReply(pooled: PooledSession, cursor: HistoryCursor | undefined) {
+    if (!cursor || !pooled.client.canForkAt) return undefined
+    return await this.conversations?.reply?.(pooled.key, newestSeen(cursor)).catch(() => undefined)
+  }
+
   /**
-   * The session finished answering, so a later revert can go back to here. Awaited before the turn ends, while the
-   * newest reply OpenCode stored is certain to be this one.
+   * The session finished answering, so a later revert can go back to here. OpenCode stores a reply some time after its
+   * first output, so only one that was not there `before` the turn is certain to be this one. Awaited before the turn
+   * ends, so that no other reply can follow yet.
    */
-  private async addForkPoint(poolKey: string, pooled: PooledSession) {
+  private async addForkPoint(poolKey: string, pooled: PooledSession, before: Promise<string | null | undefined>, signal?: AbortSignal) {
     const { cursor, step, sessionId } = pooled
     if (!cursor?.replied || cursor.uncertain || !step || !pooled.client.canForkAt) return
-    const reply = await this.conversations?.reply?.(pooled.key, newestSeen(cursor)).catch(() => undefined)
-    if (!reply || pooled.sessionId !== sessionId) return
+    let reply: string | null | undefined
+    let earlier: string | null | undefined
+    await untilAborted(Promise.all([before, this.storedReply(pooled, cursor)]).then((found) => void ([earlier, reply] = found)), signal)
+    if (!reply || earlier === undefined || reply === earlier) return
+    if (signal?.aborted || this.disposed || pooled.broken || this.pools.get(poolKey) !== pooled || pooled.sessionId !== sessionId) return
     pooled.forkPoints = addForkPoint(pooled.forkPoints, { sessionId, messageId: step, reply, cursor })
     if (!this.sessions) return
     const value = JSON.stringify(pooled.forkPoints)
@@ -1421,6 +1432,7 @@ export class AcpServerManager {
           const behind = position !== undefined && (position.compacted || position.missed.length > 0)
           // After a revert the cursor stays on the reverted message, for the next prompt to notice.
           const seen = position?.reverted ? undefined : input.history && advanceCursor(input.history, existing.cursor, behind)
+          const before = this.storedReply(existing, seen)
           finishStarting()
           this.observeState(existing)
           try {
@@ -1432,7 +1444,7 @@ export class AcpServerManager {
               existing.client.cancelTurn(existing.sessionId, this)
             })
             if (seen) this.setCursor(poolKey, existing, result.stopReason === "cancelled" ? seen : { ...seen, replied: true })
-            if (seen && result.stopReason === "end_turn") await this.addForkPoint(poolKey, existing)
+            if (seen && result.stopReason === "end_turn") await this.addForkPoint(poolKey, existing, before, input.signal)
             existing.step = undefined
             return result
           } finally {
@@ -1739,7 +1751,10 @@ export class AcpServerManager {
         const cursor = input.history && advanceCursor(input.history, previousCursor ?? (missed ? untold : undefined), missed, settled)
         if (cursor) this.setCursor(poolKey, pooled, cursor)
         const turnTools = new Map<string, TurnToolRecord>()
-        const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
+        const live = {
+          turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>(),
+          replyBefore: this.storedReply(pooled, cursor),
+        }
         pooled.live = live
         let reading = false
         let inParts = false
@@ -1845,7 +1860,7 @@ export class AcpServerManager {
       released = step.released
       if (cursor && step.produced && step.result.stopReason !== "cancelled") {
         this.markReplied(poolKey, pooled, cursor)
-        if (!released && step.result.stopReason === "end_turn") await this.addForkPoint(poolKey, pooled)
+        if (!released && step.result.stopReason === "end_turn") await this.addForkPoint(poolKey, pooled, live.replyBefore, input.signal)
       }
       return released ? { ...step.result, released } : step.result
     } finally {

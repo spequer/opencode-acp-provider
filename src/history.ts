@@ -26,8 +26,8 @@ export interface ConversationStore {
   exists(sessionID: string, messageID: string): Promise<boolean | undefined>
   /** Whether a reply to a user message is still stored, or undefined when that cannot be told. */
   replied(sessionID: string, messageID: string): Promise<boolean | undefined>
-  /** The newest stored reply to a user message, or undefined when there is none or that cannot be told. */
-  reply?(sessionID: string, messageID: string): Promise<string | undefined>
+  /** The newest stored reply to a user message, null when there is none, or undefined when that cannot be told. */
+  reply?(sessionID: string, messageID: string): Promise<string | null | undefined>
 }
 
 /** Replay budget when an agent has to be told what it missed; wider than for a new session, which is a clean start. */

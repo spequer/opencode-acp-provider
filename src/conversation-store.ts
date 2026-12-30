@@ -45,10 +45,12 @@ export function createConversationStore(options: {
       return turns && turns[0]?.type === "assistant"
     },
     async reply(sessionID, messageID) {
-      const turns = (await turnsAfter(sessionID, messageID)) ?? []
+      const turns = await turnsAfter(sessionID, messageID)
+      if (!turns) return undefined
       const next = turns.findIndex(({ type }) => type !== "assistant")
-      const id = (next < 0 ? turns : turns.slice(0, next)).at(-1)?.id
-      return typeof id === "string" ? id : undefined
+      const newest = (next < 0 ? turns : turns.slice(0, next)).at(-1)
+      if (!newest) return null
+      return typeof newest.id === "string" ? newest.id : undefined
     },
   }
 }

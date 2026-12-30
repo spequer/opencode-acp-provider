@@ -55,6 +55,6 @@ test("finds the newest reply to a message, not one to a later message", async ()
     expect(await store.reply!("ses_1", "older")).toBeUndefined()
   })
   await withStore(() => Response.json({ data: [{ id: "u2", type: "user" }, { id: "u1", type: "user" }] }), async (store) => {
-    expect(await store.reply!("ses_1", "u1")).toBeUndefined()
+    expect(await store.reply!("ses_1", "u1")).toBeNull()
   })
 })

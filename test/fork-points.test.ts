@@ -26,8 +26,15 @@ async function removeDir(dir: string) {
 }
 
 type Row = [id: string, text: string]
+type Lookup = (key: string, id: string) => Promise<string | null | undefined>
 
-async function conversation(args: string[] = [], version = "1.6.1", mcp?: any, known = true) {
+/** The host has no reply before the turn and the agent's after it. */
+function storedOnce(): Lookup {
+  const asked = new Set<string>()
+  return async (_key, id) => (asked.has(id) ? id.replace("u", "a") : (asked.add(id), null))
+}
+
+async function conversation(args: string[] = [], version = "1.6.1", mcp?: any, reply = storedOnce()) {
   const dir = await mkdtemp(join(tmpdir(), "acp-forks-"))
   cleanups.push(() => removeDir(dir))
   const log = join(dir, "rpc.log")
@@ -39,7 +46,7 @@ async function conversation(args: string[] = [], version = "1.6.1", mcp?: any, k
       servers: [{ id: "fake", command }],
       defaultCwd: dir,
       ...(mcp ? { mcp } : {}),
-      conversations: { exists: async () => undefined, replied: async () => undefined, reply: async (_key, id) => (known ? id.replace("u", "a") : undefined) },
+      conversations: { exists: async () => undefined, replied: async () => undefined, reply },
       sessions: {
         get: async (key) => entries.get(key),
         set: async (key, value) => void entries.set(key, value),
@@ -61,7 +68,7 @@ async function conversation(args: string[] = [], version = "1.6.1", mcp?: any, k
     .map(({ params }) => ({ session: params.sessionId as string, text: params.prompt[0].text as string }))
   const forks = async () => (await calls()).filter(({ method }) => method === "session/fork")
     .map(({ params }) => [params.sessionId, params._meta.jetbrains.air.fork.messageId])
-  return { open, turn, calls, prompts, forks }
+  return { open, turn, calls, prompts, forks, entries }
 }
 
 const u1: Row = ["u1", "plan apple"]
@@ -186,12 +193,43 @@ test("does not bring back a reverted reply whose message is still there", async 
 })
 
 test("does not fork when OpenCode cannot say which message holds the answer", async () => {
-  const { open, turn, forks } = await conversation([], "1.6.1", undefined, false)
+  const { open, turn, forks } = await conversation([], "1.6.1", undefined, async () => undefined)
   const instance = await open()
   await turn(instance, [u1])
   await turn(instance, [u1, a1, u2])
   await turn(instance, [u1, a1, u3])
   expect(await forks()).toEqual([])
+})
+
+test("does not take an earlier reply to the same message for the new one", async () => {
+  const { open, turn, forks } = await conversation([], "1.6.1", undefined, async (_key, id) => id.replace("u", "a"))
+  const instance = await open()
+  await turn(instance, [u1])
+  await turn(instance, [u1, a1, u2])
+  await turn(instance, [u1, a1, u3])
+  expect(await forks()).toEqual([])
+})
+
+test("a lookup still open when the manager stops or the turn is stopped records nothing", async () => {
+  for (const end of ["stop", "abort"]) {
+    let answer = (_id: string) => {}
+    let asked = 0
+    const { open, turn, entries } = await conversation([], "1.6.1", undefined, (_key, _id) =>
+      ++asked === 1 ? Promise.resolve(null) : new Promise((resolve) => (answer = resolve)))
+    const instance = await open()
+    const stop = new AbortController()
+    const running = turn(instance, [u1], { signal: stop.signal }).catch(() => undefined)
+    while (asked < 2) await Bun.sleep(5)
+    if (end === "stop") await instance.stop()
+    else {
+      stop.abort()
+      await running
+    }
+    answer("a1")
+    await running
+    await Bun.sleep(20)
+    expect([...entries.keys()].filter((key) => key.includes("forks"))).toEqual([])
+  }
 })
 
 test("does not take what was done with other MCP servers along", async () => {
