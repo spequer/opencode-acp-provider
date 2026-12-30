@@ -22,6 +22,15 @@ export function createConversationStore(options: {
       signal: AbortSignal.timeout(TIMEOUT_MS),
     })
   }
+  /** What was said after a message, oldest first, without what can sit between a message and its reply. */
+  const turnsAfter = async (sessionID: string, messageID: string) => {
+    const response = await request(`${encodeURIComponent(sessionID)}/message?order=desc&limit=${RECENT_MESSAGES}`)
+    if (!response?.ok) return undefined
+    const { data } = (await response.json()) as { data?: Array<{ id?: unknown; type?: unknown }> }
+    const position = data?.findIndex(({ id }) => id === messageID) ?? -1
+    if (position < 0) return undefined
+    return data!.slice(0, position).reverse().filter(({ type }) => typeof type === "string" && TURN_TYPES.has(type))
+  }
   return {
     async exists(sessionID, messageID) {
       const response = await request(`${encodeURIComponent(sessionID)}/message/${encodeURIComponent(messageID)}`)
@@ -32,14 +41,14 @@ export function createConversationStore(options: {
       return response.status === 404 && body?._tag === "MessageNotFoundError" ? false : undefined
     },
     async replied(sessionID, messageID) {
-      const response = await request(`${encodeURIComponent(sessionID)}/message?order=desc&limit=${RECENT_MESSAGES}`)
-      if (!response?.ok) return undefined
-      const { data } = (await response.json()) as { data?: Array<{ id?: unknown; type?: unknown }> }
-      const position = data?.findIndex(({ id }) => id === messageID) ?? -1
-      if (position < 0) return undefined
-      // Newest first. Model switches, shell commands and the like can sit between a message and its reply.
-      const next = data!.slice(0, position).reverse().find(({ type }) => typeof type === "string" && TURN_TYPES.has(type))
-      return next?.type === "assistant"
+      const turns = await turnsAfter(sessionID, messageID)
+      return turns && turns[0]?.type === "assistant"
+    },
+    async reply(sessionID, messageID) {
+      const turns = (await turnsAfter(sessionID, messageID)) ?? []
+      const next = turns.findIndex(({ type }) => type !== "assistant")
+      const id = (next < 0 ? turns : turns.slice(0, next)).at(-1)?.id
+      return typeof id === "string" ? id : undefined
     },
   }
 }

@@ -88,6 +88,7 @@ async function setup(entries = new Map<string, string>(), delay = 0) {
       get: async (key) => entries.get(key),
       set: async (key, value) => void entries.set(key, value),
       delete: async (key) => {
+        if (delay < 0) throw new Error("store is gone")
         await Bun.sleep(delay)
         entries.delete(key)
       },
@@ -173,6 +174,14 @@ for (const id of ["u2", undefined]) {
     expect(linked()).toBe(true)
   })
 }
+
+test("sends no part when the session cannot be unlinked", async () => {
+  const { run, prompts } = await setup(undefined, -1)
+  await run("u1", "hello")
+  const failed = await run("u2", `${"x".repeat(200_000)}\n\n---\n\nnext`).catch((error: Error) => error.message)
+  expect(failed).toContain("store is gone")
+  expect(await prompts()).toHaveLength(1)
+})
 
 test("a last part that failed does not leave the others behind", async () => {
   const { run, prompts } = await setup()

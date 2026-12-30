@@ -21,7 +21,7 @@ import { isCmdCommand } from "./agent-command.ts"
 import { commandCodeBackgroundTask } from "./acp-tools/command-code.ts"
 import { commandOf, record, terminalEvents, text, toolUpdateStatus } from "./acp-tools/shared.ts"
 import { effortLevels, inventoryKey, type AcpCatalog } from "./inventory.ts"
-import { addForkPoint, followStep, forkPoint, parseForkPoints, stillAnswered, type AgentStep, type ForkPoint } from "./fork-points.ts"
+import { addForkPoint, parseForkPoints, stillAnswered, type ForkPoint } from "./fork-points.ts"
 import { textOf } from "./prompt.ts"
 import { runSetup } from "./setup.ts"
 import { promptBlocks, supportsEmbeddedPdf, type AcpAttachment, type PromptCapabilities } from "./attachments.ts"
@@ -283,8 +283,8 @@ interface PooledSession {
   history: "fresh" | "retained"
   /** How much of the OpenCode conversation the session has seen; undefined when that is not known. */
   cursor?: HistoryCursor
-  /** The agent's newest message of the turn, when it names its steps. */
-  step?: AgentStep
+  /** The agent's newest step of the turn, when it names its steps. */
+  step?: string
   /** Where the conversation can be picked up again after a revert, oldest first. */
   forkPoints: ForkPoint[]
   /** The session replaced one that held reverted messages, so its first prompt replays the conversation. */
@@ -652,13 +652,16 @@ export class AcpServerManager {
     if (pooled.cursor === cursor) this.setCursor(poolKey, pooled, { ...cursor, replied: true })
   }
 
-  /** The session finished answering, so a later revert can go back to here. */
-  private addForkPoint(poolKey: string, pooled: PooledSession) {
+  /**
+   * The session finished answering, so a later revert can go back to here. Awaited before the turn ends, while the
+   * newest reply OpenCode stored is certain to be this one.
+   */
+  private async addForkPoint(poolKey: string, pooled: PooledSession) {
     const { cursor, step, sessionId } = pooled
     if (!cursor?.replied || cursor.uncertain || !step || !pooled.client.canForkAt) return
-    const point = forkPoint(sessionId, step, cursor)
-    if (!point) return
-    pooled.forkPoints = addForkPoint(pooled.forkPoints, point)
+    const reply = await this.conversations?.reply?.(pooled.key, newestSeen(cursor)).catch(() => undefined)
+    if (!reply || pooled.sessionId !== sessionId) return
+    pooled.forkPoints = addForkPoint(pooled.forkPoints, { sessionId, messageId: step, reply, cursor })
     if (!this.sessions) return
     const value = JSON.stringify(pooled.forkPoints)
     const storeKey = this.storeKey(poolKey, pooled.mcpScope)
@@ -951,6 +954,10 @@ export class AcpServerManager {
     callbacks: ReturnType<AcpServerManager["sessionCallbacks"]>,
     point?: ForkPoint,
   ) {
+    const scoped = pooled.mcpScope !== catalog?.scope
+    if (scoped) await this.cursorWrites
+    // What the agent did with other tools stays with them.
+    const forkPoints = scoped ? await this.loadForkPoints(this.storeKey(poolKey, catalog?.scope)) : pooled.forkPoints
     let choiceKnown = false
     const prepare = async (sessionId: string, effort = selection.effort) => {
       // The catalog may first appear here, and the mode command is listed only once it is known.
@@ -1005,12 +1012,8 @@ export class AcpServerManager {
     pooled.doubted = pooled.cursor?.uncertain ?? pooled.doubted
     pooled.cursor = undefined
     pooled.selection = selection
-    if (pooled.mcpScope !== catalog?.scope) {
-      pooled.mcpScope = catalog?.scope
-      // What the agent did with other tools stays with them.
-      await this.cursorWrites
-      pooled.forkPoints = await this.loadForkPoints(this.storeKey(poolKey, pooled.mcpScope))
-    }
+    pooled.mcpScope = catalog?.scope
+    pooled.forkPoints = forkPoints
     // The fresh session has its own context and mode; the old session's usage no longer applies.
     this.contextUsage.delete(modeKey(pooled.server, pooled.key))
     this.onSessionState?.(pooled.server, pooled.key)
@@ -1429,7 +1432,7 @@ export class AcpServerManager {
               existing.client.cancelTurn(existing.sessionId, this)
             })
             if (seen) this.setCursor(poolKey, existing, result.stopReason === "cancelled" ? seen : { ...seen, replied: true })
-            if (seen && result.stopReason === "end_turn") this.addForkPoint(poolKey, existing)
+            if (seen && result.stopReason === "end_turn") await this.addForkPoint(poolKey, existing)
             existing.step = undefined
             return result
           } finally {
@@ -1759,8 +1762,11 @@ export class AcpServerManager {
                 // A restart before the last part must not go back to a session that knows only half.
                 inParts = true
                 if (cursor) this.setCursor(poolKey, pooled, previousCursor)
-                this.unlinkSession(poolKey, pooled)
-                return this.cursorWrites.then(() => {})
+                const storeKey = this.storeKey(poolKey, pooled.mcpScope)
+                // Not `forgetSession`, which carries on when the store fails.
+                const unlinked = this.cursorWrites.then(() => this.sessions?.delete(storeKey))
+                this.cursorWrites = unlinked.catch(() => {})
+                return unlinked
               }
               if (cursor) this.setCursor(poolKey, pooled, cursor, true)
               else void this.rememberSession(this.storeKey(poolKey, pooled.mcpScope), pooled.sessionId)
@@ -1839,7 +1845,7 @@ export class AcpServerManager {
       released = step.released
       if (cursor && step.produced && step.result.stopReason !== "cancelled") {
         this.markReplied(poolKey, pooled, cursor)
-        if (!released && step.result.stopReason === "end_turn") this.addForkPoint(poolKey, pooled)
+        if (!released && step.result.stopReason === "end_turn") await this.addForkPoint(poolKey, pooled)
       }
       return released ? { ...step.result, released } : step.result
     } finally {
@@ -2209,7 +2215,7 @@ export class AcpServerManager {
 
   /** Record what an update changes in `sessionState`, and report a change. Without an update, a turn started or ended. */
   private observeState(pooled: PooledSession, update?: SessionUpdate) {
-    if (update) pooled.step = followStep(pooled.step, update)
+    if (typeof update?.messageId === "string" && update.messageId) pooled.step = update.messageId
     if (update?.sessionUpdate === "usage_update") {
       const used = typeof update.used === "number" ? update.used : undefined
       if (used === undefined) return

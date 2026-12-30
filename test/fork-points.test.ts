@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { addForkPoint, followStep, forkPoint, forksAtStep, parseForkPoints, stillAnswered, type ForkPoint } from "../src/fork-points.ts"
+import { addForkPoint, forksAtStep, parseForkPoints, type ForkPoint } from "../src/fork-points.ts"
 import { toHistory } from "../src/history.ts"
 import { AcpServerManager } from "../src/server-manager.ts"
 
@@ -27,7 +27,7 @@ async function removeDir(dir: string) {
 
 type Row = [id: string, text: string]
 
-async function conversation(args: string[] = [], version = "1.6.1", mcp?: any) {
+async function conversation(args: string[] = [], version = "1.6.1", mcp?: any, known = true) {
   const dir = await mkdtemp(join(tmpdir(), "acp-forks-"))
   cleanups.push(() => removeDir(dir))
   const log = join(dir, "rpc.log")
@@ -39,6 +39,7 @@ async function conversation(args: string[] = [], version = "1.6.1", mcp?: any) {
       servers: [{ id: "fake", command }],
       defaultCwd: dir,
       ...(mcp ? { mcp } : {}),
+      conversations: { exists: async () => undefined, replied: async () => undefined, reply: async (_key, id) => (known ? id.replace("u", "a") : undefined) },
       sessions: {
         get: async (key) => entries.get(key),
         set: async (key, value) => void entries.set(key, value),
@@ -162,10 +163,10 @@ test("only trusts versions that know the extension, and bounds what it keeps", (
     .toEqual([false, true, true, true, false])
   expect(forksAtStep("@agentclientprotocol/codex-acp", "9.0.0")).toBe(false)
   let points: ForkPoint[] = []
-  for (let i = 0; i < 100; i++) points = addForkPoint(points, { sessionId: "s", messageId: `step-${i}`, answer: "ok", cursor: { id: `u${i}` } })
-  points = addForkPoint(points, { sessionId: "t", messageId: "step-1", answer: "ok", cursor: { id: "u99" } })
+  for (let i = 0; i < 100; i++) points = addForkPoint(points, { sessionId: "s", messageId: `step-${i}`, reply: "a", cursor: { id: `u${i}` } })
+  points = addForkPoint(points, { sessionId: "t", messageId: "step-1", reply: "a", cursor: { id: "u99" } })
   expect(points).toHaveLength(64)
-  expect(points.at(-1)).toEqual({ sessionId: "t", messageId: "step-1", answer: "ok", cursor: { id: "u99" } })
+  expect(points.at(-1)).toEqual({ sessionId: "t", messageId: "step-1", reply: "a", cursor: { id: "u99" } })
   expect(points.at(-2)!.cursor.id).toBe("u98")
   expect(parseForkPoints(JSON.stringify([...points, { sessionId: 1 }]))).toEqual(points)
   expect(parseForkPoints(undefined)).toEqual([])
@@ -178,23 +179,19 @@ test("does not bring back a reverted reply whose message is still there", async 
   await turn(instance, [u1, a1, u2])
   // Only the reply to u1 went, and everything after it.
   await turn(instance, [u1, u3])
-  // Another model answered u1 instead.
-  await turn(instance, [u1, ["b1", "something else"], u4])
+  // Another model answered u1 instead, in the same words.
+  await turn(instance, [u1, ["b1", a1[1]], u4])
   expect(await forks()).toEqual([])
-  expect((await prompts()).at(-1)!.text).toContain("something else")
+  expect((await prompts()).at(-1)!.text).toContain(`Assistant: ${a1[1]}`)
 })
 
-test("recognizes an answer by its last step", () => {
-  const chunk = (messageId: string, text: string) => ({ sessionUpdate: "agent_message_chunk", messageId, content: { type: "text", text } })
-  const steps = [chunk("step-1", "Let me look."), { sessionUpdate: "tool_call" }, chunk("step-3", "It prints\n\n"), chunk("step-3", "  42.")]
-  const step = steps.reduce(followStep, undefined as ReturnType<typeof followStep>)!
-  const point = forkPoint("s", step, { id: "u1", replied: true })!
-  expect(point).toMatchObject({ messageId: "step-3", answer: "It prints 42." })
-  const history = (...rows: Array<["user" | "assistant", string]>) => toHistory(rows.map(([role, content], i) => ({ id: `${role[0]}${i + 1}`, role, content })))
-  expect(stillAnswered(point, history(["user", "q"], ["assistant", "Let me look."], ["assistant", "It prints\n\n  42."], ["user", "next"]))).toBe(true)
-  expect(stillAnswered(point, history(["user", "q"], ["assistant", "Let me look."], ["user", "next"]))).toBe(false)
-  expect(stillAnswered(point, history(["user", "q"], ["user", "next"], ["assistant", "It prints 42."]))).toBe(false)
-  expect(forkPoint("s", { id: "step-4", text: " " }, { id: "u1" })).toBeUndefined()
+test("does not fork when OpenCode cannot say which message holds the answer", async () => {
+  const { open, turn, forks } = await conversation([], "1.6.1", undefined, false)
+  const instance = await open()
+  await turn(instance, [u1])
+  await turn(instance, [u1, a1, u2])
+  await turn(instance, [u1, a1, u3])
+  expect(await forks()).toEqual([])
 })
 
 test("does not take what was done with other MCP servers along", async () => {
