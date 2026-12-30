@@ -1,3 +1,4 @@
+import { forksAtStep } from "./fork-points.ts"
 import { promptByteLimit, splitPrompt } from "./prompt-parts.ts"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createReadStream } from "node:fs"
@@ -28,6 +29,26 @@ interface PromptHandlers {
   onUpdate?: (update: SessionUpdate) => void
   signal?: AbortSignal
   requestPermission?: PermissionHandler
+}
+
+/** How to reattach to a conversation the agent already holds. */
+interface AttachOptions {
+  cwd: string
+  mcpServers?: AcpMcpServer[]
+  additionalDirectories?: string[]
+  meta?: Record<string, unknown>
+  /** The object that owns this session now, e.g. the server manager that restored it. */
+  owner?: object
+  /** Called when this session's command list is advertised, including one that arrived before registration. */
+  onCommands?: (commands: AcpCommand[]) => void
+  /** Persistent listener for updates emitted when no `prompt()` turn is active. */
+  onUnsolicitedUpdate?: (update: SessionUpdate) => void
+  /** Fallback permission handler for unsolicited tool calls when `autoApprove` is false. */
+  requestPermission?: PermissionHandler
+  /** Notifies listeners when an unsolicited permission prompt starts (`1`) or settles (`-1`). */
+  onPermissionChange?: (delta: 1 | -1) => void
+  /** Answers the agent's form elicitations; without it they are declined. */
+  requestElicitation?: ElicitationHandler
 }
 
 interface PartsHandlers {
@@ -162,7 +183,7 @@ interface AgentHandshake {
   agentCapabilities: {
     /** The agent can reload a persisted session with `session/load`. */
     loadSession?: boolean
-    sessionCapabilities?: { close?: boolean; resume?: unknown }
+    sessionCapabilities?: { close?: boolean; resume?: unknown; fork?: unknown }
     promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean }
     [key: string]: unknown
   }
@@ -989,24 +1010,7 @@ export class AcpClient {
    */
   async restoreSession(
     sessionId: string,
-    options: {
-      cwd: string
-      mcpServers?: AcpMcpServer[]
-      additionalDirectories?: string[]
-      meta?: Record<string, unknown>
-      /** The object that owns this session now, e.g. the server manager that restored it. */
-      owner?: object
-      /** Called when this session's command list is advertised, including one that arrived before registration. */
-      onCommands?: (commands: AcpCommand[]) => void
-      /** Persistent listener for updates emitted when no `prompt()` turn is active. */
-      onUnsolicitedUpdate?: (update: SessionUpdate) => void
-      /** Fallback permission handler for unsolicited tool calls when `autoApprove` is false. */
-      requestPermission?: PermissionHandler
-      /** Notifies listeners when an unsolicited permission prompt starts (`1`) or settles (`-1`). */
-      onPermissionChange?: (delta: 1 | -1) => void
-      /** Answers the agent's form elicitations; without it they are declined. */
-      requestElicitation?: ElicitationHandler
-    },
+    options: AttachOptions,
   ): Promise<"resumed" | "loaded" | undefined> {
     // Restores of one session run one at a time, so a takeover cannot interleave
     // with another caller's resume.
@@ -1026,18 +1030,7 @@ export class AcpClient {
 
   private async doRestoreSession(
     sessionId: string,
-    options: {
-      cwd: string
-      mcpServers?: AcpMcpServer[]
-      additionalDirectories?: string[]
-      meta?: Record<string, unknown>
-      owner?: object
-      onCommands?: (commands: AcpCommand[]) => void
-      onUnsolicitedUpdate?: (update: SessionUpdate) => void
-      requestPermission?: PermissionHandler
-      onPermissionChange?: (delta: 1 | -1) => void
-      requestElicitation?: ElicitationHandler
-    },
+    options: AttachOptions,
   ): Promise<"resumed" | "loaded" | undefined> {
     const capabilities = (await this.start()).agentCapabilities
     const resume = capabilities?.sessionCapabilities?.resume !== undefined
@@ -1060,6 +1053,34 @@ export class AcpClient {
       // Replaying a long conversation through session/load is not a control call.
       { timeout: resume ? timeout : Math.max(60_000, timeout) },
     )
+    this.adoptSession(sessionId, result, options)
+    return resume ? "resumed" : "loaded"
+  }
+
+  /** Whether `forkSession` can continue a conversation from an earlier step. */
+  get canForkAt() {
+    return forksAtStep(this.agentName, this.agentVersion) && this.handshake?.agentCapabilities?.sessionCapabilities?.fork !== undefined
+  }
+
+  /** Open a copy of a session that holds the conversation up to and including the step `messageId`. */
+  async forkSession(sourceId: string, messageId: string, options: AttachOptions): Promise<string> {
+    await this.start()
+    // An agent that does not know the extension would copy the whole conversation without saying so.
+    if (!this.canForkAt) throw new AcpError("ACP agent cannot fork a session at a step", -32601)
+    const params = sessionParams(options)
+    const result = await this.request("session/fork", {
+      sessionId: sourceId,
+      cwd: options.cwd,
+      ...params,
+      _meta: { ...params._meta, jetbrains: { air: { fork: { messageId } } } },
+    })
+    const sessionId = result?.sessionId
+    if (typeof sessionId !== "string" || !sessionId || sessionId === sourceId) throw new AcpError("ACP agent did not return a forked session", -32603)
+    this.adoptSession(sessionId, result, options)
+    return sessionId
+  }
+
+  private adoptSession(sessionId: string, result: any, options: AttachOptions) {
     this.sessions.set(sessionId, {
       modes: parseModes(result.modes),
       cwd: options.cwd,
@@ -1079,7 +1100,6 @@ export class AcpClient {
     // The notification can arrive before the response that names the session.
     const advertised = this.commands.get(sessionId)
     if (advertised) options.onCommands?.(advertised)
-    return resume ? "resumed" : "loaded"
   }
 
   /** Whether this client still holds the ACP session and can take another prompt. */

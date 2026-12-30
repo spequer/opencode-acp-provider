@@ -11,6 +11,10 @@ const sessionDirectories = new Map()
 const sessionMcp = new Map()
 const sessionPrompts = new Map()
 const sessionSelections = new Map()
+// With `--forks`, how many answers each session holds. Kept in a file next to `--sessions-file`, like the sessions.
+const stepsFile = () => `${argument("--sessions-file")}.steps`
+const sessionSteps = () => (existsSync(stepsFile()) ? JSON.parse(readFileSync(stepsFile(), "utf8")) : {})
+const setSteps = (id, steps) => writeFileSync(stepsFile(), JSON.stringify({ ...sessionSteps(), [id]: steps }))
 const configOptions = [
   {
     id: "model",
@@ -157,7 +161,7 @@ function handle(message) {
           protocolVersion: 1,
           agentInfo: { name: argument("--agent-name") ?? "fake-agent", version: argument("--agent-version") ?? "1.0.0" },
           agentCapabilities: {
-            sessionCapabilities: { close: true, ...(canRestore ? { resume: {} } : {}) },
+            sessionCapabilities: { close: true, ...(process.argv.includes("--forks") ? { fork: {} } : {}), ...(canRestore ? { resume: {} } : {}) },
             ...(canRestore ? { loadSession: true } : {}),
             ...(argument("--prompt-capabilities")
               ? { promptCapabilities: Object.fromEntries(argument("--prompt-capabilities").split(",").map((name) => [name, true])) }
@@ -222,6 +226,18 @@ function handle(message) {
         reply()
       }
       return
+    }
+    case "session/fork": {
+      const step = Number(/^step-(\d+)$/.exec(message.params?._meta?.jetbrains?.air?.fork?.messageId)?.[1])
+      const steps = sessionSteps()[message.params?.sessionId]
+      if (process.argv.includes("--refuse-forks") || !(step <= steps)) {
+        return send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: `no step ${step} to fork at` } })
+      }
+      const sessionId = `sess-${100 + Object.keys(sessionSteps()).length}`
+      rememberSession(sessionId)
+      setSteps(sessionId, step)
+      sessionSelections.set(sessionId, { model: "slow", effort: "high" })
+      return send({ jsonrpc: "2.0", id: message.id, result: { sessionId, configOptions: optionsFor(sessionId) } })
     }
     case "session/resume":
     case "session/load": {
@@ -767,7 +783,9 @@ function handle(message) {
         rawOutput: { stdout: "a.txt" },
       })
       const reply = `got:${text}`
-      update(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } })
+      const step = process.argv.includes("--forks") ? (sessionSteps()[sessionId] ?? 0) + 1 : undefined
+      if (step) setSteps(sessionId, step)
+      update(sessionId, { sessionUpdate: "agent_message_chunk", ...(step ? { messageId: `step-${step}` } : {}), content: { type: "text", text: reply } })
       update(sessionId, { sessionUpdate: "usage_update", used: 12, size: 200 })
 
       const usage = process.argv.includes("--turn-usage")
