@@ -419,12 +419,17 @@ The plugin records how far each ACP session has followed the OpenCode conversati
   prompt, marked as another model's. If that prompt is one of the agent's slash commands, they wait for the turn after.
 - **You reverted messages the agent had seen.** ACP cannot remove them from a session, so the next turn opens a new
   one and replays the remaining conversation as text. What the agent held beyond that text, such as files it read, is
-  not carried over.
+  not carried over. Antigravity 1.5.28 and later can instead copy its session up to the last answer that is left, with
+  everything it held; the replay is used when that fails, or for turns answered before the plugin recorded such points.
 
 Before opening a new session the plugin asks the OpenCode service whether the message is still stored, since a request
 also leaves out compacted messages. When OpenCode does not run as its background service, it goes by the request alone
 and misses a revert followed by a compaction, or of only the agent's reply. Reverting only a reply you had
 interrupted is not noticed either way.
+
+Antigravity cuts off the end of a message above 192,000 bytes. A longer prompt is sent to it in up to four parts: it
+only reads the first ones, which takes a short turn each, and answers after the last. Older history beyond that is left
+out. Stopping in between discards the ACP session, and the next message starts a new one.
 
 Sessions opened by an earlier version are followed from their next turn on.
 

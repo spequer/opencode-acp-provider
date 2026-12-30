@@ -1,3 +1,5 @@
+import { forksAtStep } from "./fork-points.ts"
+import { promptByteLimit, splitPrompt } from "./prompt-parts.ts"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createReadStream } from "node:fs"
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
@@ -20,6 +22,40 @@ export type ContentBlock =
   | { type: "audio"; data: string; mimeType: string }
   | { type: "resource_link"; uri: string; name?: string; mimeType?: string }
   | { type: "resource"; resource: { uri: string; mimeType?: string; text?: string; blob?: string } }
+
+interface PromptHandlers {
+  /** The object that owns the session; a mismatched call is refused. */
+  owner?: object
+  onUpdate?: (update: SessionUpdate) => void
+  signal?: AbortSignal
+  requestPermission?: PermissionHandler
+}
+
+/** How to reattach to a conversation the agent already holds. */
+interface AttachOptions {
+  cwd: string
+  mcpServers?: AcpMcpServer[]
+  additionalDirectories?: string[]
+  meta?: Record<string, unknown>
+  /** The object that owns this session now, e.g. the server manager that restored it. */
+  owner?: object
+  /** Called when this session's command list is advertised, including one that arrived before registration. */
+  onCommands?: (commands: AcpCommand[]) => void
+  /** Persistent listener for updates emitted when no `prompt()` turn is active. */
+  onUnsolicitedUpdate?: (update: SessionUpdate) => void
+  /** Fallback permission handler for unsolicited tool calls when `autoApprove` is false. */
+  requestPermission?: PermissionHandler
+  /** Notifies listeners when an unsolicited permission prompt starts (`1`) or settles (`-1`). */
+  onPermissionChange?: (delta: 1 | -1) => void
+  /** Answers the agent's form elicitations; without it they are declined. */
+  requestElicitation?: ElicitationHandler
+}
+
+interface PartsHandlers {
+  /** The user's new message, which a prompt too long for all its parts must not lose. */
+  newest?: string
+  onReading?: (reading: boolean) => void | Promise<void>
+}
 
 export interface SessionUpdate {
   sessionUpdate: string
@@ -147,7 +183,7 @@ interface AgentHandshake {
   agentCapabilities: {
     /** The agent can reload a persisted session with `session/load`. */
     loadSession?: boolean
-    sessionCapabilities?: { close?: boolean; resume?: unknown }
+    sessionCapabilities?: { close?: boolean; resume?: unknown; fork?: unknown }
     promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean }
     [key: string]: unknown
   }
@@ -300,6 +336,8 @@ interface SessionState {
   onUpdate?: (update: SessionUpdate) => void
   onUnsolicitedUpdate?: (update: SessionUpdate) => void
   requestPermission?: PermissionHandler
+  /** Set while the agent only reads the first parts of a long prompt, when nothing it asks for is granted. */
+  reading?: { cancelled: boolean }
   defaultRequestPermission?: PermissionHandler
   onPermissionChange?: (delta: 1 | -1) => void
   requestElicitation?: ElicitationHandler
@@ -315,6 +353,8 @@ interface SessionState {
 interface RequestOptions {
   timeout?: number
   signal?: AbortSignal
+  /** Runs once the request is written to the agent. */
+  onSent?: () => void
   /** Runs when the signal aborts, e.g. to send `session/cancel`. */
   onAbort?: () => void
   /** How long to wait for a reply after abort before rejecting. Defaults to 5s. */
@@ -676,7 +716,9 @@ export class AcpClient {
         const session = this.sessions.get(params.sessionId)
         const handler = session?.requestPermission ?? session?.defaultRequestPermission
         const approved =
-          this.options.autoApprove !== false
+          session?.reading
+            ? false
+            : this.options.autoApprove !== false
             ? Boolean(allow)
             : handler
               ? await (async () => {
@@ -716,6 +758,7 @@ export class AcpClient {
       }
 
       if (method === "fs/write_text_file") {
+        if (this.sessions.get(message.params?.sessionId)?.reading) throw new AcpError("Read the whole prompt before writing files")
         await this.writeTextFile(message.params ?? {})
         this.reply(message.id!, {}, undefined, undefined, child)
         return
@@ -733,7 +776,7 @@ export class AcpClient {
   private async answerElicitation(params: AcpElicitationRequest): Promise<AcpElicitationResponse> {
     const session = typeof params.sessionId === "string" ? this.sessions.get(params.sessionId) : undefined
     const handler = session?.requestElicitation
-    if (!session || !handler) {
+    if (!session || !handler || session.reading) {
       this.log("debug", `declining ACP elicitation without a handler: ${params.message ?? ""}`)
       return { action: "decline" }
     }
@@ -855,6 +898,7 @@ export class AcpClient {
 
       try {
         this.write({ jsonrpc: "2.0", id, method, params })
+        options.onSent?.()
       } catch (error) {
         fail(error instanceof Error ? error : new Error(String(error)))
       }
@@ -966,24 +1010,7 @@ export class AcpClient {
    */
   async restoreSession(
     sessionId: string,
-    options: {
-      cwd: string
-      mcpServers?: AcpMcpServer[]
-      additionalDirectories?: string[]
-      meta?: Record<string, unknown>
-      /** The object that owns this session now, e.g. the server manager that restored it. */
-      owner?: object
-      /** Called when this session's command list is advertised, including one that arrived before registration. */
-      onCommands?: (commands: AcpCommand[]) => void
-      /** Persistent listener for updates emitted when no `prompt()` turn is active. */
-      onUnsolicitedUpdate?: (update: SessionUpdate) => void
-      /** Fallback permission handler for unsolicited tool calls when `autoApprove` is false. */
-      requestPermission?: PermissionHandler
-      /** Notifies listeners when an unsolicited permission prompt starts (`1`) or settles (`-1`). */
-      onPermissionChange?: (delta: 1 | -1) => void
-      /** Answers the agent's form elicitations; without it they are declined. */
-      requestElicitation?: ElicitationHandler
-    },
+    options: AttachOptions,
   ): Promise<"resumed" | "loaded" | undefined> {
     // Restores of one session run one at a time, so a takeover cannot interleave
     // with another caller's resume.
@@ -1003,18 +1030,7 @@ export class AcpClient {
 
   private async doRestoreSession(
     sessionId: string,
-    options: {
-      cwd: string
-      mcpServers?: AcpMcpServer[]
-      additionalDirectories?: string[]
-      meta?: Record<string, unknown>
-      owner?: object
-      onCommands?: (commands: AcpCommand[]) => void
-      onUnsolicitedUpdate?: (update: SessionUpdate) => void
-      requestPermission?: PermissionHandler
-      onPermissionChange?: (delta: 1 | -1) => void
-      requestElicitation?: ElicitationHandler
-    },
+    options: AttachOptions,
   ): Promise<"resumed" | "loaded" | undefined> {
     const capabilities = (await this.start()).agentCapabilities
     const resume = capabilities?.sessionCapabilities?.resume !== undefined
@@ -1037,6 +1053,34 @@ export class AcpClient {
       // Replaying a long conversation through session/load is not a control call.
       { timeout: resume ? timeout : Math.max(60_000, timeout) },
     )
+    this.adoptSession(sessionId, result, options)
+    return resume ? "resumed" : "loaded"
+  }
+
+  /** Whether `forkSession` can continue a conversation from an earlier step. */
+  get canForkAt() {
+    return forksAtStep(this.agentName, this.agentVersion) && this.handshake?.agentCapabilities?.sessionCapabilities?.fork !== undefined
+  }
+
+  /** Open a copy of a session that holds the conversation up to and including the step `messageId`. */
+  async forkSession(sourceId: string, messageId: string, options: AttachOptions): Promise<string> {
+    await this.start()
+    // An agent that does not know the extension would copy the whole conversation without saying so.
+    if (!this.canForkAt) throw new AcpError("ACP agent cannot fork a session at a step", -32601)
+    const params = sessionParams(options)
+    const result = await this.request("session/fork", {
+      sessionId: sourceId,
+      cwd: options.cwd,
+      ...params,
+      _meta: { ...params._meta, jetbrains: { air: { fork: { messageId } } } },
+    })
+    const sessionId = result?.sessionId
+    if (typeof sessionId !== "string" || !sessionId || sessionId === sourceId) throw new AcpError("ACP agent did not return a forked session", -32603)
+    this.adoptSession(sessionId, result, options)
+    return sessionId
+  }
+
+  private adoptSession(sessionId: string, result: any, options: AttachOptions) {
     this.sessions.set(sessionId, {
       modes: parseModes(result.modes),
       cwd: options.cwd,
@@ -1056,7 +1100,6 @@ export class AcpClient {
     // The notification can arrive before the response that names the session.
     const advertised = this.commands.get(sessionId)
     if (advertised) options.onCommands?.(advertised)
-    return resume ? "resumed" : "loaded"
   }
 
   /** Whether this client still holds the ACP session and can take another prompt. */
@@ -1154,20 +1197,79 @@ export class AcpClient {
     return modes ? { ...modes, availableModes: [...modes.availableModes] } : undefined
   }
 
-  /** Send a prompt turn and stream `session/update` notifications. */
-  async prompt(
+  /**
+   * Send a prompt turn and stream `session/update` notifications. A prompt above the agent's size limit goes out in
+   * parts, all but the last of which the agent only reads. `onReading` is told `true`, and awaited, before the first and
+   * `false` once the last part is written; a turn that ends in between leaves the session half told.
+   */
+  async prompt(sessionId: string, prompt: string | ContentBlock[], handlers: PromptHandlers & PartsHandlers = {}): Promise<PromptResult> {
+    const limit = promptByteLimit(this.agentName)
+    const blocks: ContentBlock[] = typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt
+    const at = blocks.findIndex((block) => block.type === "text")
+    const text = blocks[at]
+    const parts = limit && text?.type === "text" ? splitPrompt(text.text, limit, handlers.newest) : []
+    const session = this.sessions.get(sessionId)
+    if (parts.length < 2 || !session || !this.matchesOwner(session, handlers.owner) || handlers.signal?.aborted) {
+      return this.promptOnce(sessionId, blocks, handlers)
+    }
+
+    this.log("debug", `sending a long prompt to ACP session ${sessionId} in ${parts.length} parts`)
+    const last = blocks.map((block, i) => (i === at ? { type: "text" as const, text: parts.at(-1)! } : block))
+    const run = this.promptInParts(sessionId, session, parts.slice(0, -1), last, handlers)
+    // A new owner has to wait for all the parts, not for the one being read.
+    const turn = run.catch(() => {})
+    if (session.reading) session.turn = turn
+    try {
+      return await run
+    } finally {
+      if (session.turn === turn) session.turn = undefined
+    }
+  }
+
+  private async promptInParts(
     sessionId: string,
-    prompt: string | ContentBlock[],
-    handlers: {
-      /** The object that owns the session; a mismatched call is refused. */
-      owner?: object
-      onUpdate?: (update: SessionUpdate) => void
-      signal?: AbortSignal
-      requestPermission?: PermissionHandler
-    } = {},
+    session: SessionState,
+    leading: string[],
+    last: ContentBlock[],
+    handlers: PromptHandlers & PartsHandlers,
+  ): Promise<PromptResult> {
+    const timeout = this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
+    const deadline = Date.now() + timeout
+    const limits = () => ({ timeout: timeout > 0 ? Math.max(1, deadline - Date.now()) : timeout })
+    const reading = { cancelled: false }
+    session.reading = reading
+    const prepared = handlers.onReading?.(true)
+    const onUpdate = (update: SessionUpdate) => {
+      // The agent's "OK" is not part of its answer.
+      if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") handlers.onUpdate?.(update)
+    }
+    try {
+      await prepared
+      for (const part of leading) {
+        if (reading.cancelled) return { stopReason: "cancelled", text: "" }
+        const result = await this.promptOnce(sessionId, [{ type: "text", text: part }], { ...handlers, onUpdate }, limits())
+        // The agent may finish a part just before the cancel reaches it.
+        if (result.stopReason === "cancelled" || reading.cancelled || handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
+        if (result.stopReason !== "end_turn") throw new AcpError(`The agent stopped while reading a long prompt: ${result.stopReason}`)
+      }
+      session.reading = undefined
+      return await this.promptOnce(sessionId, last, handlers, { ...limits(), onSent: () => void handlers.onReading?.(false) })
+    } finally {
+      if (session.reading === reading) {
+        session.reading = undefined
+        session.onUpdate = undefined
+        session.requestPermission = undefined
+      }
+    }
+  }
+
+  private async promptOnce(
+    sessionId: string,
+    blocks: ContentBlock[],
+    handlers: PromptHandlers,
+    limits: Pick<RequestOptions, "timeout" | "onSent"> = {},
   ): Promise<PromptResult> {
     if (handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
-    const blocks: ContentBlock[] = typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt
     const session = this.sessions.get(sessionId)
     if (!session) throw new AcpError(`Unknown ACP session: ${sessionId}`)
     if (!this.matchesOwner(session, handlers.owner)) {
@@ -1187,12 +1289,12 @@ export class AcpClient {
     }
     session.onUpdate = onUpdate
 
-    const promptTimeout = this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS
     const request = this.request(
       "session/prompt",
       { sessionId, prompt: blocks },
       {
-        timeout: promptTimeout,
+        timeout: this.options.promptTimeoutMs ?? DEFAULT_PROMPT_TIMEOUT_MS,
+        ...limits,
         signal: handlers.signal,
         onAbort: () => this.cancelTurn(sessionId, handlers.owner),
       },
@@ -1200,7 +1302,7 @@ export class AcpClient {
     // A new owner waits on this turn to know the session is free; it must never
     // reject, or a taken-over turn would surface as an unhandled rejection.
     const turn = request.catch(() => {})
-    session.turn = turn
+    if (!session.reading) session.turn = turn
     try {
       const result = await request
       if (result?.usage || result?._meta?.usage) {
@@ -1216,7 +1318,8 @@ export class AcpClient {
       this.abortElicitations(session, turn)
       if (session.turn === turn) session.turn = undefined
       const current = this.sessions.get(sessionId)
-      if (current?.onUpdate === onUpdate) {
+      // Between parts, a late update still belongs to this turn.
+      if (current?.onUpdate === onUpdate && !session.reading) {
         current.onUpdate = undefined
         current.requestPermission = undefined
       }
@@ -1258,6 +1361,7 @@ export class AcpClient {
   cancelTurn(sessionId: string, owner?: object) {
     const session = this.sessions.get(sessionId)
     if (!this.matchesOwner(session, owner)) return
+    if (session?.reading) session.reading.cancelled = true
     this.abortElicitations(session)
     try {
       this.notify("session/cancel", { sessionId })

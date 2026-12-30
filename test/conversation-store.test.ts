@@ -43,3 +43,18 @@ test("finds whether a message still has its reply", async () => {
     expect(await store.replied("ses_1", "older")).toBeUndefined()
   })
 })
+
+test("finds the newest reply to a message, not one to a later message", async () => {
+  const data = [
+    { id: "b2", type: "assistant" }, { id: "u2", type: "user" }, { id: "x", type: "idle" },
+    { id: "a1b", type: "assistant" }, { id: "s1", type: "shell" }, { id: "a1", type: "assistant" }, { id: "u1", type: "user" },
+  ]
+  await withStore(() => Response.json({ data }), async (store) => {
+    expect(await store.reply!("ses_1", "u1")).toBe("a1b")
+    expect(await store.reply!("ses_1", "u2")).toBe("b2")
+    expect(await store.reply!("ses_1", "older")).toBeUndefined()
+  })
+  await withStore(() => Response.json({ data: [{ id: "u2", type: "user" }, { id: "u1", type: "user" }] }), async (store) => {
+    expect(await store.reply!("ses_1", "u1")).toBeNull()
+  })
+})
