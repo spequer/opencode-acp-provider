@@ -425,6 +425,10 @@ also leaves out compacted messages. When OpenCode does not run as its background
 and misses a revert followed by a compaction, or of only the agent's reply. Reverting only a reply you had
 interrupted is not noticed either way.
 
+Antigravity cuts off the end of a message above 192,000 bytes. A longer prompt is sent to it in up to four parts: it
+only reads the first ones, which takes a short turn each, and answers after the last. Older history beyond that is left
+out. Stopping in between discards the ACP session, and the next message starts a new one.
+
 Sessions opened by an earlier version are followed from their next turn on.
 
 ## Server options

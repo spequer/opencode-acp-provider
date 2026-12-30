@@ -1,3 +1,4 @@
+import { promptByteLimit, splitPrompt } from "./prompt-parts.ts"
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import { createReadStream } from "node:fs"
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
@@ -20,6 +21,14 @@ export type ContentBlock =
   | { type: "audio"; data: string; mimeType: string }
   | { type: "resource_link"; uri: string; name?: string; mimeType?: string }
   | { type: "resource"; resource: { uri: string; mimeType?: string; text?: string; blob?: string } }
+
+interface PromptHandlers {
+  /** The object that owns the session; a mismatched call is refused. */
+  owner?: object
+  onUpdate?: (update: SessionUpdate) => void
+  signal?: AbortSignal
+  requestPermission?: PermissionHandler
+}
 
 export interface SessionUpdate {
   sessionUpdate: string
@@ -300,6 +309,8 @@ interface SessionState {
   onUpdate?: (update: SessionUpdate) => void
   onUnsolicitedUpdate?: (update: SessionUpdate) => void
   requestPermission?: PermissionHandler
+  /** The agent is only reading the first parts of a long prompt, so it has nothing to ask for yet. */
+  reading?: boolean
   defaultRequestPermission?: PermissionHandler
   onPermissionChange?: (delta: 1 | -1) => void
   requestElicitation?: ElicitationHandler
@@ -676,7 +687,9 @@ export class AcpClient {
         const session = this.sessions.get(params.sessionId)
         const handler = session?.requestPermission ?? session?.defaultRequestPermission
         const approved =
-          this.options.autoApprove !== false
+          session?.reading
+            ? false
+            : this.options.autoApprove !== false
             ? Boolean(allow)
             : handler
               ? await (async () => {
@@ -1155,19 +1168,53 @@ export class AcpClient {
   }
 
   /** Send a prompt turn and stream `session/update` notifications. */
+  /**
+   * Run a turn. A prompt above the agent's size limit goes out in parts, all but the last of which the agent only
+   * reads. `onIncomplete` reports a prompt that ended before its last part, which leaves the session half told.
+   */
   async prompt(
     sessionId: string,
     prompt: string | ContentBlock[],
-    handlers: {
-      /** The object that owns the session; a mismatched call is refused. */
-      owner?: object
-      onUpdate?: (update: SessionUpdate) => void
-      signal?: AbortSignal
-      requestPermission?: PermissionHandler
-    } = {},
+    handlers: PromptHandlers & { onIncomplete?: () => void } = {},
+  ): Promise<PromptResult> {
+    const limit = promptByteLimit(this.agentName)
+    const blocks: ContentBlock[] = typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt
+    const at = blocks.findIndex((block) => block.type === "text")
+    const text = blocks[at]
+    const parts = limit && text?.type === "text" ? splitPrompt(text.text, limit) : []
+    if (parts.length < 2) return this.promptOnce(sessionId, blocks, handlers)
+
+    this.log("debug", `sending a long prompt to ACP session ${sessionId} in ${parts.length} parts`)
+    const session = this.sessions.get(sessionId)
+    let complete = false
+    try {
+      for (const part of parts.slice(0, -1)) {
+        if (session) session.reading = true
+        const result = await this.promptOnce(sessionId, [{ type: "text", text: part }], {
+          ...handlers,
+          onUpdate: (update) => {
+            // The agent's "OK" is not part of its answer.
+            if (update.sessionUpdate !== "agent_message_chunk" && update.sessionUpdate !== "agent_thought_chunk") handlers.onUpdate?.(update)
+          },
+        })
+        if (result.stopReason === "cancelled" || handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
+        if (result.stopReason !== "end_turn") throw new AcpError(`The agent stopped while reading a long prompt: ${result.stopReason}`)
+      }
+      complete = true
+      if (session) session.reading = false
+      return await this.promptOnce(sessionId, blocks.map((block, i) => (i === at ? { type: "text", text: parts.at(-1)! } : block)), handlers)
+    } finally {
+      if (session) session.reading = false
+      if (!complete) handlers.onIncomplete?.()
+    }
+  }
+
+  private async promptOnce(
+    sessionId: string,
+    blocks: ContentBlock[],
+    handlers: PromptHandlers,
   ): Promise<PromptResult> {
     if (handlers.signal?.aborted) return { stopReason: "cancelled", text: "" }
-    const blocks: ContentBlock[] = typeof prompt === "string" ? [{ type: "text", text: prompt }] : prompt
     const session = this.sessions.get(sessionId)
     if (!session) throw new AcpError(`Unknown ACP session: ${sessionId}`)
     if (!this.matchesOwner(session, handlers.owner)) {

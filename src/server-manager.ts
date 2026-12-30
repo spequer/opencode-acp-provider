@@ -1632,6 +1632,7 @@ export class AcpServerManager {
         const turnTools = new Map<string, TurnToolRecord>()
         const live = { turn: new LiveTurn(), tools: turnTools, asking: 0, handedOver: new Set<string>() }
         pooled.live = live
+        let incomplete = false
         // Held for the agent's turn, which can outlast this step.
         pooled.pending += 1
         const turn = pooled.client
@@ -1643,6 +1644,7 @@ export class AcpServerManager {
             },
             signal: live.turn.signal,
             requestPermission: onPermission && ((request) => whileAsking(live, () => onPermission(request))),
+            onIncomplete: () => void (incomplete = true),
           })
           .then((result) => {
             this.recordUnfinishedTools(pooled, turnTools, result.stopReason)
@@ -1667,6 +1669,8 @@ export class AcpServerManager {
             throw error
           })
           .finally(() => {
+            // Half a conversation is worse than none, so the next prompt tells it to a new session.
+            if (incomplete) this.forgetPooled(poolKey, pooled)
             pooled.active = Math.max(0, pooled.active - 1)
             pooled.pending = Math.max(0, pooled.pending - 1)
             this.observeState(pooled)
